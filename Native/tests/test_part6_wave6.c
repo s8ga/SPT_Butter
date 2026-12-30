@@ -387,19 +387,22 @@ int perfopt_run_part6_wave6(void) {
 
         perfopt_driver_reset_clock();
         perfopt_driver_begin_frame_ex(1, 10000u);
-        int32_t s1 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* first call -> exec */
+        int32_t s0 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* initial insert (staggered phase_off) */
+        perfopt_hostility_test_bump_event();
         perfopt_driver_begin_frame_ex(2, 10000u);
+        int32_t s1 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* dirty wakeup anchors last_us = now_us */
+        perfopt_driver_begin_frame_ex(3, 10000u);
         int32_t s2 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* clean, 10ms < 333ms -> skip */
         hs.count = 1; /* hit aggro rule changed */
-        perfopt_driver_begin_frame_ex(3, 10000u);
-        int32_t s3 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* 0-frame wakeup */
         perfopt_driver_begin_frame_ex(4, 10000u);
+        int32_t s3 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* 0-frame wakeup */
+        perfopt_driver_begin_frame_ex(5, 10000u);
         int32_t s4 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* clean -> skip */
         perfopt_hostility_test_bump_event();
-        perfopt_driver_begin_frame_ex(5, 10000u);
+        perfopt_driver_begin_frame_ex(6, 10000u);
         int32_t s5 = perfopt_hostility_test_should_skip((uintptr_t)&hos); /* event wakeup */
-        if (s1 != 0 || s2 != 1 || s3 != 0 || s4 != 1 || s5 != 0) {
-            printf("W6_HOSTILITY_P3_FAIL: skip seq=(%d,%d,%d,%d,%d) exp=(0,1,0,1,0)\n", s1, s2, s3, s4, s5);
+        if (s0 != 0 || s1 != 0 || s2 != 1 || s3 != 0 || s4 != 1 || s5 != 0) {
+            printf("W6_HOSTILITY_P3_FAIL: skip seq=(%d,%d,%d,%d,%d,%d) exp=(0,0,1,0,1,0)\n", s0, s1, s2, s3, s4, s5);
             p3_fails++;
         }
         if (h_inst) {

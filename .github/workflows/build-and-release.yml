@@ -45,6 +45,8 @@ jobs:
           & 7z l $zips[0].FullName
           & 7z t $zips[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "7z integrity test failed!" }
+          $bad = & 7z l -slt $zips[0].FullName | Select-String '^Path = ' | ForEach-Object { $_.Line.Substring(7) } | Where-Object { $_ -ne $zips[0].FullName -and $_ -notmatch '^BepInEx([\\/]|$)' }
+          if ($bad) { throw "Unexpected non-BepInEx root entries in zip: $($bad -join ', ')" }
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4

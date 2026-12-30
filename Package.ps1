@@ -233,8 +233,8 @@ Copy-Item -LiteralPath $nativeDll -Destination (Join-Path $pluginStage 'SPT_Butt
 
 $readmePath = Join-Path $ScriptRoot 'README.md'
 $licensePath = Join-Path $ScriptRoot 'LICENSE'
-if (Test-Path -LiteralPath $readmePath) { Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageRoot 'README.md') -Force }
-if (Test-Path -LiteralPath $licensePath) { Copy-Item -LiteralPath $licensePath -Destination (Join-Path $stageRoot 'LICENSE') -Force }
+if (Test-Path -LiteralPath $readmePath) { Copy-Item -LiteralPath $readmePath -Destination (Join-Path $pluginStage 'README.md') -Force }
+if (Test-Path -LiteralPath $licensePath) { Copy-Item -LiteralPath $licensePath -Destination (Join-Path $pluginStage 'LICENSE') -Force }
 
 $zipName = "SPT_Butter-v$version-$SptTag.zip"
 $zipPath = Join-Path $distRoot $zipName
@@ -244,8 +244,8 @@ $hashLines = @()
 foreach ($rel in @(
     'BepInEx/plugins/SPT_Butter/SPT_Butter.Client.dll',
     'BepInEx/plugins/SPT_Butter/SPT_ButterNative.dll',
-    'README.md',
-    'LICENSE'
+    'BepInEx/plugins/SPT_Butter/README.md',
+    'BepInEx/plugins/SPT_Butter/LICENSE'
 )) {
     $fp = Join-Path $stageRoot ($rel -replace '/', '\')
     if (Test-Path -LiteralPath $fp) {
@@ -253,17 +253,17 @@ foreach ($rel in @(
         $hashLines += "$h  $rel"
     }
 }
-$shaFileStage = Join-Path $stageRoot 'SHA256SUMS.txt'
+$shaFileStage = Join-Path $pluginStage 'SHA256SUMS.txt'
 [System.IO.File]::WriteAllText($shaFileStage, (($hashLines -join "`r`n") + "`r`n"), [System.Text.UTF8Encoding]::new($false))
 
 Push-Location $stageRoot
 try {
     $7z = Get-Command '7z' -ErrorAction SilentlyContinue
     if ($7z) {
-        & $7z.Source a -tzip -mx=9 $zipPath 'BepInEx' 'README.md' 'LICENSE' 'SHA256SUMS.txt' | Out-Null
+        & $7z.Source a -tzip -mx=9 $zipPath 'BepInEx' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
     } else {
-        Compress-Archive -Path @('BepInEx', 'README.md', 'LICENSE', 'SHA256SUMS.txt') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+        Compress-Archive -Path @('BepInEx') -DestinationPath $zipPath -CompressionLevel Optimal -Force
     }
 } finally {
     Pop-Location
