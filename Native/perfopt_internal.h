@@ -59,7 +59,7 @@ static inline int perfopt_wall_hz_should_run(
 }
 
 static inline uint32_t perfopt_hash_key_u64(uint64_t key, uint32_t mask) {
-    return (uint32_t)(((key ^ (key >> 17)) * PERFOPT_CACHE_HASH_MULT) >> 56) & mask;
+    return (uint32_t)(((key ^ (key >> 17)) * PERFOPT_CACHE_HASH_MULT) >> 48) & mask;
 }
 
 #ifdef _WIN32
@@ -72,6 +72,8 @@ uint8_t perfopt_bot_late_lookup_flags(uintptr_t player_ptr);
 uint32_t perfopt_bot_late_get_frame(void);
 int32_t perfopt_bot_late_get_bounded_combat(void);
 void perfopt_arms_sync_reset_local_overlap(void);
+int32_t perfopt_unity_anim_filter_is_active_on_frame(uint32_t frame);
+int32_t perfopt_unity_anim_filter_can_freeze_visible_ik(uintptr_t player_ptr, uint32_t frame);
 
 /* Iteration 24 (24C/24D/24E) read-only .S in-place patch templates */
 extern const uint8_t perfopt_patch_unity_entity_id_check_start[];

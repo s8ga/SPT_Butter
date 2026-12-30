@@ -134,27 +134,18 @@ internal static unsafe partial class BotLateTickNativeOpt
             }
         }
 
-        // Static-pose gate metadata: Player -> MovementContext + PreviousPosition / _rotation / _poseLevel
+        // MovementContext.PreviousPosition is unpopulated (always 0,0,0) in live EFT 5.0 raids;
+        // keep static-pose gating off so UpdateTriggerColliderSearcher runs at its 1/2 local & 1/4..1/16 AI cadence.
+        _trigLocalStaticMaxAge = 0;
+        _trigAiStaticMaxAge = 0;
+        _trigStaticPlayerMcOff = 0;
+        _trigStaticPosOff = 0;
+        _trigStaticRotOff = 0;
+        _trigStaticPoseOff = 0;
         if (_trigInstalled)
         {
-            bool mcOk = TryResolvePlayerMovementContextOffset(out int offPlayerMc, errors);
-            bool posOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("PreviousPosition", out int offPrevPos, errors);
-            bool rotOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_rotation", out int offRot, errors);
-            bool poseOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_poseLevel", out int offPose, errors);
-            if (mcOk && posOk && rotOk && poseOk)
-            {
-                _trigStaticPlayerMcOff = offPlayerMc;
-                _trigStaticPosOff = offPrevPos;
-                _trigStaticRotOff = offRot;
-                _trigStaticPoseOff = offPose;
-                ApplyTrigLocalStatic();
-                ApplyTrigAiStatic();
-            }
-            else
-            {
-                // Static gate stays off (offsets 0 => fail open); half-rate budgeter is unaffected.
-                Plugin.Log?.LogWarning($"[UpgradeCheck] [bot_late_tick] 17A/19B static gate disabled ({string.Join("; ", errors)}).");
-            }
+            ApplyTrigLocalStatic();
+            ApplyTrigAiStatic();
         }
 
         // 3) EFT.Player.LateUpdate() -> MovementContext.DirectApplyMotion
@@ -296,6 +287,8 @@ internal static unsafe partial class BotLateTickNativeOpt
         {
             NativeSimd.perfopt_motion_hook_set_skip_combat(motionSkipCombat ? 1 : 0);
         }
+        bool sdShootingOk = Il2CppLookup.TryGetFieldOffset<global::ShootData>("Shooting", out int offSdShooting, null);
+        NativeSimd.perfopt_bot_late_set_shoot_offset((sdShootingOk && offSdShooting > 0) ? offSdShooting : -1);
         _trigUserEnabled = trigBudgetEnabled;
         _motionUserEnabled = motionBudgetEnabled;
         _vpassUserEnabled = visualPassBudgetEnabled;

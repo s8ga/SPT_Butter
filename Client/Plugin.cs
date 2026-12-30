@@ -70,6 +70,11 @@ public sealed class Plugin : BasePlugin
                 "Close-quarters sphere (meters) where unscoped visible AI keep 100% full pose/IK rate alongside all active OpticCamera targets (used by Balanced60Hz/Custom).",
                 new AcceptableValueRange<float>(0.0f, 30.0f),
                 new ConfigurationManagerAttributes { Order = 80 }));
+        ConfigEntry<int> cfgDeathRagdollTargetHz = Config.Bind("0. Performance Preset", "DeathRagdollTargetHz", 60,
+            new ConfigDescription(
+                "Physics simulation target Hz during fresh near-camera (<18m) death ragdoll falls (default 60 Hz with automatic 1% Low backpressure guard; 15..240 = bounded Hz; 0 = uncapped).",
+                new AcceptableValueRange<int>(0, 240),
+                new ConfigurationManagerAttributes { Order = 70 }));
 
         ConfigEntry<bool> cfgCpuAffinity = BindAdv("1. CPU & Threading", "ReleaseHybridCores", true,
             "Release 0xC03C3 core mask lock to all logical cores while keeping Unity MainThread on P-cores.");
@@ -99,6 +104,12 @@ public sealed class Plugin : BasePlugin
             "Skip ScopeOverlayRenderer.Render (RecordScopeMask) when OpticSight is inactive and no registered CollimatorSight is visible within range.");
         ConfigEntry<bool> cfgCameraLayerHygiene = BindAdv("2. RenderStack", "EnableCameraLayerHygiene", true,
             "Tighten Shells/RainDrops spherical cull distances and suppress shadows on intensity==0 local spots without modifying Camera/Sun culling masks.");
+        ConfigEntry<bool> cfgCorpseShadowOpt = BindAdv("2. RenderStack", "EnableCorpseShadowOpt", true,
+            "Disable dynamic shadow casting on settled corpse tiny weapon/gear sub-meshes (<15cm) and settled corpses beyond 20m while keeping corpse models 100% visible.");
+        ConfigEntry<float> cfgCorpseShadowMaxMeters = BindAdv("2. RenderStack", "CorpseShadowMaxMeters", 20.0f,
+            "Distance (meters) beyond which settled corpses stop casting dynamic shadows (5..150m; models remain visible).");
+        ConfigEntry<float> cfgCorpseSmallPartMaxM = BindAdv("2. RenderStack", "CorpseSmallPartShadowMaxMeters", 0.15f,
+            "Maximum mesh bounds extent (meters) treated as a tiny sub-mesh whose shadow casting is suppressed on settled corpses (default 0.15m).");
         ConfigEntry<bool> cfgBotCull = BindAdv("3. Bot Culling", "EnableBotAnimCull", true,
             "Use AVX2 SIMD frustum+distance classification to strip off-frustum bot IK/FBBIK/Procedural animators.");
         ConfigEntry<bool> cfgUnityAnimFilter = BindAdv("3. Bot Culling", "EnableUnityAnimFilter", true,
@@ -119,8 +130,11 @@ public sealed class Plugin : BasePlugin
             "Treat in-frustum bots whose SkinnedMeshRenderers remain invisible across consecutive scans as occluded and demote IK/Procedural.");
         ConfigEntry<int> cfgOcclusionConfirmScans = BindAdv("3. Bot Culling", "OcclusionConfirmScans", 3,
             "Consecutive invisible scans required before demoting an in-frustum bot (0-frame wakeup when visible).");
-        ConfigEntry<string> cfgVisibleExemptionMode = BindAdv("3. Bot Culling", "VisibleExemptionMode", "AngularAdaptive",
-            "Wave 5 (AngularAdaptive / Strict100Pct): AngularAdaptive keeps all in-OpticCamera & near unscoped visible bots at 100% while stepping sub-pixel far unscoped visible bone solvers (FBBIK/LocalSceneIk/ArmsLate) at 62.5 Hz.");
+        ConfigEntry<string> cfgVisibleExemptionMode = BindAdv("3. Bot Culling", "VisibleExemptionMode", "Strict100Pct",
+            new ConfigDescription(
+                "Strict100Pct (default) = 100% full solver rate on all visible unoccluded AI in Fidelity; AngularAdaptive = steps foot-IK batch (EnqueueLocalSceneIkPlayer) at 62.5 Hz on sub-pixel far unscoped visible AI while keeping FBBIK & ArmsLate 100% synced.",
+                new AcceptableValueList<string>("Strict100Pct", "AngularAdaptive"),
+                advTag));
         ConfigEntry<float> cfgUnscopedIkMinPixels = BindAdv("3. Bot Culling", "UnscopedIkMinScreenPixels", 1.0f,
             "Wave 5 P_11 pixel threshold controlling unscoped visible AI 100% bone-solver cutoff (~28.7m at 720p default FOV; scales automatically with resolution and FOV).");
         ConfigEntry<bool> cfgPhysOverlapCache = BindAdv("4. Physics", "EnableOverlapCache", true,
@@ -151,12 +165,12 @@ public sealed class Plugin : BasePlugin
             "Install zero-marshaling native x64 raycast cache inside BotMover.CastFromPos (zero managed transitions).");
         ConfigEntry<int> cfgBotCastMaxAge = BindAdv("4. Physics", "BotCastMaxAgeFrames", 24,
             "Maximum cache age in frames for native BotMover.CastFromPos ground raycast cache.");
-        ConfigEntry<float> cfgBotCastMaxXzDist = BindAdv("4. Physics", "BotCastMaxXzDist", 0.60f,
+        ConfigEntry<float> cfgBotCastMaxXzDist = BindAdv("4. Physics", "BotCastMaxXzDist", 0.25f,
             "Maximum XZ drift (meters) for native BotMover.CastFromPos ground raycast cache.");
         ConfigEntry<bool> cfgBotCombatRayNative = BindAdv("4. Physics", "EnableBotCombatRayNativeCache", true,
             "Install zero-marshaling native x64 cache on ShootData.CheckFriendlyFire linecasts (Pillar 2 Phase 2).");
-        ConfigEntry<int> cfgBotCombatFfMaxAge = BindAdv("4. Physics", "BotCombatFfMaxAgeFrames", 6,
-            "Maximum cache age in frames for ShootData.CheckFriendlyFire cache.");
+        ConfigEntry<int> cfgBotCombatFfMaxAge = BindAdv("4. Physics", "BotCombatFfMaxAgeFrames", 2,
+            "Maximum cache age in frames for blocked (hold-fire) ShootData.CheckFriendlyFire hits; clear-to-shoot results are never cached across frames.");
         ConfigEntry<bool> cfgOverlapLnNative = BindAdv("4. Physics", "EnableOverlapLnNativeCache", true,
             "Install zero-marshaling native x64 spatial+direction cache on FirearmController.OverlapLn (LocalPlayer clear-only <=1.5cm/1.6deg/3f, AI <=8cm/5.7deg/12f).");
         ConfigEntry<int> cfgOverlapLnLocalMaxAge = BindAdv("4. Physics", "OverlapLnLocalMaxAgeFrames", 3,
@@ -216,13 +230,13 @@ public sealed class Plugin : BasePlugin
         ConfigEntry<int> cfgHostilityFallbackMs = BindAdv("5. AI & World Loop", "BotGroupHostilityFallbackMs", 333,
             "Wave 6 (P3): Passive background re-evaluation interval (ms) when dirty gate is enabled and state is clean.");
         ConfigEntry<bool> cfgPhysSimOpt = BindAdv("4. Physics", "EnablePhysicsSimOpt", true,
-            "Wave 6 (P0): Wall-clock Hz cap and dormant all-sleeping early-out for PhysicsExtensions+Simulation.Update (exempts vehicles, airdrops, tripwires, broken doors, grenades, and near-player fresh bodies).");
+            "Wave 6 (P0): Wall-clock Hz cap and dormant all-sleeping early-out for PhysicsExtensions+Simulation.Update (exempts vehicles, airdrops, tripwires, broken doors, grenades, and fresh near-camera death ragdolls during fall).");
         ConfigEntry<int> cfgPhysSimTargetHz = BindAdv("4. Physics", "PhysicsSimTargetHz", 55,
-            "Wave 6 (P0): Target simulation Hz for distant/settled cosmetic rigidbodies (0 = uncapped).");
+            "Wave 6 (P0): Target simulation Hz for settled/distant cosmetic rigidbodies after the fresh-fall grace window (0 = uncapped).");
         ConfigEntry<bool> cfgPhysSimSleepSkip = BindAdv("4. Physics", "PhysicsSimSleepSkip", true,
             "Wave 6 (P0): Elide full-scene Physics.Simulate when all tracked cosmetic rigidbodies are sleeping.");
         ConfigEntry<int> cfgPhysSimFreshGraceMs = BindAdv("4. Physics", "PhysicsSimFreshGraceMs", 650,
-            "Wave 6 (P0): Duration (ms) after spawn during which near-player (<18m) cosmetic rigidbodies keep 100% full-rate simulation.");
+            "Wave 6 (P0): Duration (ms) after spawn during which near-player (<18m) cosmetic rigidbodies (death ragdolls) run at 100% uncapped full frame rate.");
         ConfigEntry<bool> cfgArmorLogOpt = BindAdv("5. AI & World Loop", "SuppressArmorBlockedLog", true,
             "Wave 6 (Item D): Bypass only the single unconditional '>>> Shot blocked by armor piece' Debug.Log call site inside ArmorComponent.SetPenetrationStatus.");
         ConfigEntry<bool> cfgMgBeltOpt = BindAdv("2. RenderStack", "EnableMgBeltOpt", true,
@@ -254,9 +268,9 @@ public sealed class Plugin : BasePlugin
         ConfigEntry<bool> cfgFbbikBudget = BindAdv("5. AI & World Loop", "EnableFbbikBudget", true,
             "Distance-tier visible AI FBBIKUpdate natively (<=12m 100%, 12-30m 50%, >30m 25%, occluded skip).");
         ConfigEntry<bool> cfgLimitMotionBudget = BindAdv("5. AI & World Loop", "EnableLimitMotionBudget", true,
-            "Stride MovementContext.LimitMotionXZ penetration checks for occluded/distant/static AI while preserving exact Velocity and full-rate prone checks.");
+            "Stride MovementContext.LimitMotionXZ penetration checks for occluded and stationary AI while preserving exact Velocity and 100% full-rate checks for all visible moving & prone AI.");
         ConfigEntry<bool> cfgArmsLateBudget = BindAdv("5. AI & World Loop", "EnableArmsLateBudget", true,
-            "Stride Player.ArmsLateUpdate natively for occluded AI (1/8 patrol, 1/4 combat) and visible >8m patrol AI (1/4) while keeping LocalPlayer and close/visible combat AI 100%.");
+            "Stride Player.ArmsLateUpdate natively for occluded AI (1/8 patrol, 1/4 combat) and Animator-locked Balanced60Hz AI while keeping LocalPlayer and visible Fidelity AI 100%.");
         ConfigEntry<bool> cfgBoundedCombat = BindAdv("5. AI & World Loop", "BoundedCombatCadence", true,
             "Cap >=15m and >=30m combat AI animation/IK/arms/motion cadence while keeping <15m CQB at 100% full rate.");
         ConfigEntry<bool> cfgCoverPairOpt = BindAdv("5. AI & World Loop", "EnableCombatCoverPairOpt", true,
@@ -354,11 +368,21 @@ public sealed class Plugin : BasePlugin
         }
         cfgVisibleAiTargetHz.SettingChanged += OnVisibleCapSettingChanged;
         cfgVisibleAiFullRateMeters.SettingChanged += OnVisibleCapSettingChanged;
+        cfgVisibleExemptionMode.SettingChanged += (_, _) =>
+            BotAnimCullOpt.VisibleExemptionMode = string.Equals(cfgVisibleExemptionMode.Value, "AngularAdaptive", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        cfgUnscopedIkMinPixels.SettingChanged += (_, _) =>
+            BotAnimCullOpt.UnscopedIkMinPixels = cfgUnscopedIkMinPixels.Value;
         BotAnimCullOpt.AnimStrideEnabled = cfgBotPlayableStride.Value;
         UnityAnimFilterOpt.Initialize(cfgUnityAnimFilter.Value, cfgUnityAnimFilterArms.Value, cfgUnityAnimMidMask.Value, cfgUnityAnimFarMask.Value);
+        cfgUnityAnimFilter.SettingChanged += (_, _) => UnityAnimFilterOpt.Instance.Enabled = cfgUnityAnimFilter.Value;
+        cfgUnityAnimFilterArms.SettingChanged += (_, _) => UnityAnimFilterOpt.Instance.FilterAiArms = cfgUnityAnimFilterArms.Value;
         HideoutLeakFix.Initialize(cfgHideoutFix.Value);
         RenderStackPassOpt.Initialize(cfgRenderStackPass.Value, cfgSkipEmptyDistortion.Value, cfgCameraLayerHygiene.Value, cfgSkipIdleScopeOverlay.Value, cfgCullDistantCollimators.Value);
         cfgCameraLayerHygiene.SettingChanged += (_, _) => RenderStackPassOpt.CameraLayerHygiene = cfgCameraLayerHygiene.Value;
+        CorpseShadowOpt.Initialize(cfgCorpseShadowOpt.Value, cfgCorpseShadowMaxMeters.Value, cfgCorpseSmallPartMaxM.Value);
+        cfgCorpseShadowOpt.SettingChanged += (_, _) => CorpseShadowOpt.Enabled = cfgCorpseShadowOpt.Value;
+        cfgCorpseShadowMaxMeters.SettingChanged += (_, _) => CorpseShadowOpt.MaxMeters = cfgCorpseShadowMaxMeters.Value;
+        cfgCorpseSmallPartMaxM.SettingChanged += (_, _) => CorpseShadowOpt.SmallPartMaxMeters = cfgCorpseSmallPartMaxM.Value;
         MgBeltOpt.Initialize(cfgMgBeltOpt.Value, cfgMgBeltMaxDist.Value);
         PhysicsOverlapCacheOpt.Initialize(cfgPhysOverlapCache.Value, cfgCeOverlapMaxAge.Value, cfgSccOverlapMaxAge.Value, cfgOverlapCacheMaxDist.Value, cfgCeOverlapMaxDist.Value, cfgCameraSafePos.Value);
         PhysicsRaycastCacheOpt.Initialize(cfgPhysRaycastCache.Value, cfgRaycastCacheMaxAge.Value, cfgGroundFlatMaxXzDist.Value, cfgGroundRayTierAware.Value);
@@ -377,7 +401,12 @@ public sealed class Plugin : BasePlugin
         UnityCullLodOpt.Initialize(cfgUnityCullLod.Value, cfgUnityLodCalcJob.Value, cfgUnityCullFilter.Value, cfgUnityFrustumCull.Value);
         UnityHotpathOpt.Initialize(cfgUnityHotpath.Value, cfgUnityVisNodesDedup.Value, cfgUnityEntityIdCheck.Value, cfgUnityTransformDirty.Value, cfgUnityPlayableCreateFd.Value, cfgUnityJobSpin.Value, cfgUnityJobSpinCount.Value, cfgUnityVisNodesPrefetchMode.Value);
         BotsControllerOpt.Initialize(cfgBotsControllerOpt.Value, cfgHostilityStride.Value, cfgHostilityDeLinq.Value, cfgHostilityDirtyGate.Value, cfgHostilityFallbackMs.Value);
-        PhysicsSimOpt.Initialize(cfgPhysSimOpt.Value, cfgPhysSimTargetHz.Value, cfgPhysSimSleepSkip.Value, cfgPhysSimFreshGraceMs.Value);
+        PhysicsSimOpt.Initialize(cfgPhysSimOpt.Value, cfgPhysSimTargetHz.Value, cfgPhysSimSleepSkip.Value, cfgPhysSimFreshGraceMs.Value, cfgDeathRagdollTargetHz.Value);
+        cfgPhysSimOpt.SettingChanged += (_, _) => PhysicsSimOpt.Enabled = cfgPhysSimOpt.Value;
+        cfgPhysSimTargetHz.SettingChanged += (_, _) => PhysicsSimOpt.TargetHz = cfgPhysSimTargetHz.Value;
+        cfgDeathRagdollTargetHz.SettingChanged += (_, _) => PhysicsSimOpt.FreshNearTargetHz = cfgDeathRagdollTargetHz.Value;
+        cfgPhysSimSleepSkip.SettingChanged += (_, _) => PhysicsSimOpt.SleepSkipEnabled = cfgPhysSimSleepSkip.Value;
+        cfgPhysSimFreshGraceMs.SettingChanged += (_, _) => PhysicsSimOpt.FreshGraceMs = cfgPhysSimFreshGraceMs.Value;
         ArmorLogOpt.Initialize(cfgArmorLogOpt.Value);
         BotHearingPathOpt.Initialize(cfgBotHearingPath.Value, cfgHearingMaxPaths.Value, cfgHearingFrameBudgetUs.Value);
         BotLateTickNativeOpt.Initialize(
@@ -397,6 +426,11 @@ public sealed class Plugin : BasePlugin
             cfgArmsLateBudget.Value,
             cfgBoundedCombat.Value);
         CombatCoverPairOpt.Initialize(cfgCoverPairOpt.Value, cfgCoverBurst.Value, cfgEcorePair.Value, cfgCoverMaxPerFrame.Value, cfgCoverFrameBudgetUs.Value);
+        cfgStrideVisibleWov.SettingChanged += (_, _) => BotLateTickNativeOpt.StrideVisibleWov = cfgStrideVisibleWov.Value;
+        cfgIkBatchBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.IkBatchBudgetEnabled = cfgIkBatchBudget.Value;
+        cfgFbbikBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.FbbikBudgetEnabled = cfgFbbikBudget.Value;
+        cfgLimitMotionBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.LimitMotionBudgetEnabled = cfgLimitMotionBudget.Value;
+        cfgArmsLateBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.ArmsLateBudgetEnabled = cfgArmsLateBudget.Value;
         VisionAsyncRayBatchOpt.Initialize(cfgVisionAsyncBatch.Value);
         PhysicsSyncCoalescerOpt.Initialize(cfgPhysSyncCoalesce.Value, cfgElideAiArmsSync.Value, cfgLocalArmsSyncStride.Value);
         IdleModHookCoalescerOpt.Initialize(cfgIdleModHooks.Value, cfgSuppressConfigMgr.Value, cfgSuppressDebugNoclip.Value, cfgSuppressOrphanedDetours.Value);
@@ -410,6 +444,7 @@ public sealed class Plugin : BasePlugin
             UnityAnimFilterOpt.Module,
             HideoutLeakFix.Module,
             RenderStackPassOpt.Module,
+            CorpseShadowOpt.Module,
             MgBeltOpt.Module,
             PhysicsOverlapCacheOpt.Module,
             PhysicsRaycastCacheOpt.Module,
@@ -546,6 +581,7 @@ public sealed class Plugin : BasePlugin
             unity_anim_filter = UnityAnimFilterOpt.Module.CaptureSnapshot(),
             hideout_fix = HideoutLeakFix.Module.CaptureSnapshot(),
             render_stack_pass = RenderStackPassOpt.Module.CaptureSnapshot(),
+            corpse_shadow_opt = CorpseShadowOpt.Module.CaptureSnapshot(),
             phys_overlap_cache = PhysicsOverlapCacheOpt.Module.CaptureSnapshot(),
             phys_raycast_cache = PhysicsRaycastCacheOpt.Module.CaptureSnapshot(),
             scc_native_ground = SimpleCcNativeGroundOpt.Module.CaptureSnapshot(),

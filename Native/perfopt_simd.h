@@ -362,10 +362,17 @@ PERFOPT_API void perfopt_ground_ray_hook_uninstall(void);
  */
 PERFOPT_API void perfopt_bot_late_set_frame(uint32_t frame);
 PERFOPT_API void perfopt_bot_late_clear_bots(void);
+PERFOPT_API void perfopt_bot_late_set_shoot_offset(int32_t shootdata_shooting_off);
 PERFOPT_API void perfopt_bot_late_sync_bots(
     int32_t count,
     const uintptr_t* player_ptrs,
     const uint8_t* flags);
+PERFOPT_API void perfopt_bot_late_sync_bots_ex(
+    int32_t count,
+    const uintptr_t* player_ptrs,
+    const uint8_t* flags,
+    const uintptr_t* shoot_data_ptrs,
+    const uint8_t* shooting_warm);
 PERFOPT_API void perfopt_bot_late_set_bounded_combat(int32_t enabled);
 PERFOPT_API int32_t perfopt_bot_late_get_bounded_combat(void);
 PERFOPT_API void perfopt_bot_late_set_visible_period_us(uint32_t period_us);
@@ -579,17 +586,101 @@ PERFOPT_API void perfopt_fbbik_hook_uninstall(void);
 
 /**
  * Iteration 15B (Pillar 2 Phase 2): Native x64 zero-marshaling cache for
- * `ShootData.CheckFriendlyFire(Vector3 from, Vector3 to)` (15B prologue).
+ * `ShootData.CheckFriendlyFire(Vector3 from, Vector3 to)` (15B prologue), plus
+ * live 3-gate barrel/analytic capsule friendly-fire guard across CheckFriendlyFire,
+ * ShootData.Shoot (10B), and ShootData.ManualUpdate (13B).
  */
+typedef struct PerfOptFfGuardConfig {
+    int32_t sd_owner_off;
+    int32_t sd_player_off;
+    int32_t sd_gameworld_off;
+    int32_t sd_shooting_off;
+    int32_t bot_memory_off;
+    int32_t bot_group_off;
+    int32_t mem_goal_enemy_off;
+    int32_t enemy_person_off;
+    int32_t player_hands_off;
+    int32_t player_is_dead_off;
+    int32_t player_id_off;
+    int32_t player_profile_off;
+    int32_t player_aidata_off;
+    int32_t player_bones_off;
+    int32_t profile_info_off;
+    int32_t info_side_off;
+    int32_t aidata_bot_owner_off;
+    int32_t pb_weapon_root_off;
+    int32_t pb_body_tf_off;
+    int32_t fc_weapon_root_off;
+    int32_t fc_fireport_off;
+    int32_t gw_alive_list_off;
+    int32_t list_items_off;
+    int32_t list_size_off;
+    int32_t array_first_off;
+    int32_t cached_ptr_off;
+    int32_t wall_los_mask;
+    int32_t pb_head_tf_off;
+    uintptr_t firearm_ctrl_klass;
+    uintptr_t ai_firearm_ctrl_klass;
+    uintptr_t mouselook_fn;
+    uintptr_t mouselook_mi;
+    uintptr_t tf_get_pos_fn;
+    uintptr_t tf_get_pos_mi;
+    uintptr_t bf_get_pos_fn;
+    uintptr_t bf_get_pos_mi;
+    uintptr_t fc_get_wdir_fn;
+    uintptr_t fc_get_wdir_mi;
+    uintptr_t ai_get_wdir_fn;
+    uintptr_t ai_get_wdir_mi;
+    uintptr_t linecast_fn;
+    uintptr_t linecast_mi;
+    uintptr_t sd_end_shoot_fn;
+    uintptr_t sd_end_shoot_mi;
+} PerfOptFfGuardConfig;
+
+_Static_assert(sizeof(PerfOptFfGuardConfig) == 240u, "PerfOptFfGuardConfig ABI size");
+
 PERFOPT_API int32_t perfopt_ff_hook_install(uintptr_t check_ff_base);
 PERFOPT_API void perfopt_ff_hook_set_enabled(int32_t enabled);
 PERFOPT_API void perfopt_ff_hook_set_frame(int32_t frame);
 PERFOPT_API void perfopt_ff_hook_set_max_age(int32_t max_age_frames);
 PERFOPT_API int32_t perfopt_ff_hook_get_max_age(void);
+PERFOPT_API void perfopt_ff_hook_set_sync_fn(uintptr_t sync_fn, uintptr_t sync_mi);
+PERFOPT_API void perfopt_ff_hook_set_guard_config(const PerfOptFfGuardConfig* cfg);
+PERFOPT_API void perfopt_ff_hook_set_wall_mask(int32_t wall_los_mask);
+PERFOPT_API int32_t perfopt_ff_aux_hooks_install(uintptr_t shoot_base, uintptr_t manual_upd_base);
+PERFOPT_API void perfopt_ff_aux_hooks_uninstall(void);
+PERFOPT_API void perfopt_ff_shoot_hook_get_cave(uintptr_t* out_stub_addr, uint32_t* out_stub_bytes);
+PERFOPT_API void perfopt_ff_manual_hook_get_cave(uintptr_t* out_stub_addr, uint32_t* out_stub_bytes);
+PERFOPT_API void perfopt_ff_hook_set_muzzle_guard(
+    int32_t sd_player_off,
+    int32_t player_hands_off,
+    int32_t fc_weapon_root_off,
+    int32_t cached_ptr_off,
+    uintptr_t firearm_ctrl_klass,
+    uintptr_t ai_firearm_ctrl_klass,
+    uintptr_t mouselook_fn,
+    uintptr_t mouselook_mi,
+    uintptr_t tf_get_pos_fn,
+    uintptr_t tf_get_pos_mi,
+    uintptr_t fc_get_wdir_fn,
+    uintptr_t fc_get_wdir_mi,
+    uintptr_t ai_get_wdir_fn,
+    uintptr_t ai_get_wdir_mi);
 PERFOPT_API void perfopt_ff_cache_reset(void);
 PERFOPT_API int32_t perfopt_ff_hook_is_installed(void);
 PERFOPT_API int32_t perfopt_ff_hook_is_enabled(void);
 PERFOPT_API void perfopt_ff_hook_get_stats(uint64_t* out_hits, uint64_t* out_misses, uintptr_t* out_site);
+PERFOPT_API void perfopt_ff_hook_get_muzzle_stats(
+    uint64_t* out_refreshes,
+    uint64_t* out_muzzle_checks,
+    uint64_t* out_muzzle_blocks);
+PERFOPT_API void perfopt_ff_hook_get_guard_stats(
+    uint64_t* out_refreshes,
+    uint64_t* out_muzzle_checks,
+    uint64_t* out_muzzle_blocks,
+    uint64_t* out_ally_sweep_blocks,
+    uint64_t* out_shoot_blocks,
+    uint64_t* out_midburst_aborts);
 PERFOPT_API void perfopt_ff_hook_get_cave(uintptr_t* out_stub_addr, uint32_t* out_stub_bytes);
 PERFOPT_API void perfopt_ff_hook_uninstall(void);
 
@@ -899,6 +990,8 @@ PERFOPT_API void perfopt_unity_anim_filter_set_stride_masks(uint32_t mid_mask, u
 PERFOPT_API void perfopt_unity_anim_filter_set_periods_us(uint32_t mid_period_us, uint32_t far_period_us);
 PERFOPT_API void perfopt_unity_anim_filter_set_visible_period_us(uint32_t visible_period_us);
 PERFOPT_API uint32_t perfopt_unity_anim_filter_get_visible_period_us(void);
+PERFOPT_API void perfopt_unity_anim_filter_set_ignore_hw_visible(int32_t ignore);
+PERFOPT_API int32_t perfopt_unity_anim_filter_get_ignore_hw_visible(void);
 PERFOPT_API int32_t perfopt_unity_anim_filter_is_installed(void);
 PERFOPT_API int32_t perfopt_unity_anim_filter_is_enabled(void);
 PERFOPT_API void perfopt_unity_anim_filter_get_stats(
@@ -966,6 +1059,12 @@ PERFOPT_API void perfopt_cycle_meter_get_summary(
     uint64_t* out_max_cycles,
     uint64_t* out_last_cycles);
 PERFOPT_API int32_t perfopt_cycle_meter_dump_csv(const char* utf8_path);
+
+/**
+ * Wave 6 (P0): `PhysicsExtensions+Simulation.Update` death-ragdoll simulation rate.
+ */
+PERFOPT_API void perfopt_phys_sim_set_fresh_near_hz(int32_t hz);
+PERFOPT_API int32_t perfopt_phys_sim_get_fresh_near_hz(void);
 
 #ifdef __cplusplus
 }

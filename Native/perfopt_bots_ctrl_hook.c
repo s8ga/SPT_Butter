@@ -22,9 +22,9 @@
 
 #define BOTS_SUB_COUNT            6u
 #define BOTS_CTRL_PROLOGUE_LEN    15u
-#define BOTS_HOSTILITY_SLOTS      128u
+#define BOTS_HOSTILITY_SLOTS      512u
 #define BOTS_HOSTILITY_MASK       (BOTS_HOSTILITY_SLOTS - 1u)
-#define BOTS_HOSTILITY_PROBE_LEN  8u
+#define BOTS_HOSTILITY_PROBE_LEN  16u
 #define BOTS_SPLITMIX_GAMMA       0x9E3779B97F4A7C15ULL
 #define BOTS_KNUTH_MULT32         2654435761ULL
 #define BOTS_ADD_ENEMY_PRO_LEN    10u
@@ -55,6 +55,7 @@ typedef struct HostilitySlot {
     uint64_t key;
     uint64_t last_us;
     uint64_t last_dirty_stamp;
+    uint64_t last_alive_dirty;
     uint32_t last_frame;
     int32_t last_world_stamp;
 } HostilitySlot;
@@ -89,6 +90,7 @@ typedef struct HostilityHookState {
     uint64_t executed;
     uint64_t dirty_wakeups;
     uint64_t event_epoch;
+    uint64_t rem_enemy_epoch;
     int32_t installed;
     int32_t stride;
     int32_t dirty_gate_enabled;
@@ -114,6 +116,8 @@ typedef struct HostilityHookState {
     uintptr_t gw_ptr;
     uint32_t cached_stamp_frame;
     int32_t cached_world_stamp;
+    int32_t cached_alive_stamp;
+    int32_t prev_alive_size;
     uint32_t stub_bytes;
     uint32_t pad0;
     uintptr_t target_base;
@@ -162,7 +166,8 @@ static HostilityHookState g_hostility_hook = {
     .stride = 4,
     .dirty_gate_enabled = 1,
     .fallback_ms = BOTS_DEFAULT_FALLBACK_MS,
-    .cached_stamp_frame = 0xFFFFFFFFu
+    .cached_stamp_frame = 0xFFFFFFFFu,
+    .prev_alive_size = -1
 };
 static HostilityContainsHook g_hostility_contains = { 0 };
 static HostilityNotifyHook g_hostility_add_enemy = { 0 };
@@ -184,6 +189,8 @@ void perfopt_bots_ctrl_reset_state(void) {
     memset(g_hostility_slots, 0, sizeof(g_hostility_slots));
     g_hostility_hook.cached_stamp_frame = 0xFFFFFFFFu;
     g_hostility_hook.cached_world_stamp = 0;
+    g_hostility_hook.cached_alive_stamp = 0;
+    g_hostility_hook.prev_alive_size = -1;
 }
 
 PERFOPT_API void perfopt_bots_ctrl_set_gameworld(uintptr_t gw_ptr) {
@@ -192,6 +199,8 @@ PERFOPT_API void perfopt_bots_ctrl_set_gameworld(uintptr_t gw_ptr) {
         __atomic_store_n(&g_hostility_hook.gw_ptr, gw_ptr, __ATOMIC_RELEASE);
         g_hostility_hook.cached_stamp_frame = 0xFFFFFFFFu;
         g_hostility_hook.cached_world_stamp = 0;
+        g_hostility_hook.cached_alive_stamp = 0;
+        g_hostility_hook.prev_alive_size = -1;
     }
 }
 
@@ -220,8 +229,9 @@ static int32_t bots_ctrl_update_dispatch(uintptr_t inst_ptr) {
     return 1;
 }
 
-static int32_t get_world_players_stamp(uint32_t frame) {
+static int32_t get_world_players_stamp(uint32_t frame, int32_t* out_alive_stamp) {
     if (frame == g_hostility_hook.cached_stamp_frame) {
+        if (out_alive_stamp != NULL) *out_alive_stamp = g_hostility_hook.cached_alive_stamp;
         return g_hostility_hook.cached_world_stamp;
     }
     g_hostility_hook.cached_stamp_frame = frame;
@@ -233,6 +243,8 @@ static int32_t get_world_players_stamp(uint32_t frame) {
         || g_hostility_hook.list_ver_off <= 0)
     {
         g_hostility_hook.cached_world_stamp = 0;
+        g_hostility_hook.cached_alive_stamp = 0;
+        if (out_alive_stamp != NULL) *out_alive_stamp = 0;
         return 0;
     }
 
@@ -240,28 +252,41 @@ static int32_t get_world_players_stamp(uint32_t frame) {
         && *(const uintptr_t*)(gw_ptr + (uintptr_t)g_hostility_hook.cached_ptr_off) == 0)
     {
         g_hostility_hook.cached_world_stamp = 0;
+        g_hostility_hook.cached_alive_stamp = 0;
+        if (out_alive_stamp != NULL) *out_alive_stamp = 0;
         return 0;
     }
 
     const uintptr_t reg_ptr = *(const uintptr_t*)(gw_ptr + (uintptr_t)g_hostility_hook.gw_reg_players_off);
     if (reg_ptr == 0) {
         g_hostility_hook.cached_world_stamp = 0;
+        g_hostility_hook.cached_alive_stamp = 0;
+        if (out_alive_stamp != NULL) *out_alive_stamp = 0;
         return 0;
     }
 
     const int32_t size = *(const int32_t*)(reg_ptr + (uintptr_t)g_hostility_hook.list_size_off);
     const int32_t ver = *(const int32_t*)(reg_ptr + (uintptr_t)g_hostility_hook.list_ver_off);
     uint64_t st = mix_stamp64(0xCBF29CE484222325ULL, ((uint64_t)(uint32_t)ver << 32) | (uint32_t)size);
+    int32_t alive_st = 0;
     if (g_hostility_hook.gw_alive_players_off > 0) {
         const uintptr_t alive_ptr = *(const uintptr_t*)(gw_ptr + (uintptr_t)g_hostility_hook.gw_alive_players_off);
         if (alive_ptr != 0u) {
             const int32_t asz = *(const int32_t*)(alive_ptr + (uintptr_t)g_hostility_hook.list_size_off);
             const int32_t aver = *(const int32_t*)(alive_ptr + (uintptr_t)g_hostility_hook.list_ver_off);
-            st = mix_stamp64(st, ((uint64_t)(uint32_t)aver << 32) | (uint32_t)asz);
+            const uint64_t ah = mix_stamp64(0x517CC1B727220A95ULL, ((uint64_t)(uint32_t)aver << 32) | (uint32_t)asz);
+            alive_st = (int32_t)(ah ^ (ah >> 32));
+            /* Keep new spawns (size growth) as 0-frame immediate wakeups; stagger pure death removals. */
+            if (g_hostility_hook.prev_alive_size >= 0 && asz > g_hostility_hook.prev_alive_size) {
+                st = mix_stamp64(st, ah);
+            }
+            g_hostility_hook.prev_alive_size = asz;
         }
     }
     const int32_t stamp = (int32_t)(st ^ (st >> 32));
     g_hostility_hook.cached_world_stamp = stamp;
+    g_hostility_hook.cached_alive_stamp = alive_st;
+    if (out_alive_stamp != NULL) *out_alive_stamp = alive_st;
     return stamp;
 }
 
@@ -330,7 +355,7 @@ static uint8_t hostility_members_contains_fast(uintptr_t list_ptr, uintptr_t bot
     if (list_ptr != 0u && items_off > 0 && size_off > 0 && first_off > 0) {
         const int32_t size = *(const int32_t*)(list_ptr + (uintptr_t)size_off);
         const uintptr_t items = *(const uintptr_t*)(list_ptr + (uintptr_t)items_off);
-        if (size >= 0 && size <= 128 && items != 0u) {
+        if (size >= 0 && size <= 4096 && items != 0u) {
             const uintptr_t* arr = (const uintptr_t*)(items + (uintptr_t)first_off);
             for (int32_t i = 0; i < size; ++i) {
                 if (arr[i] == bot_ptr) {
@@ -356,7 +381,7 @@ static int32_t hostility_event_notify_void(uintptr_t inst_ptr) {
 
 static int32_t hostility_event_notify_rem(uintptr_t inst_ptr) {
     (void)inst_ptr;
-    __atomic_fetch_add(&g_hostility_hook.event_epoch, 1ULL, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_hostility_hook.rem_enemy_epoch, 1ULL, __ATOMIC_RELEASE);
     ++g_hostility_rem_enemy.events;
     return 0;
 }
@@ -382,9 +407,11 @@ static int32_t hostility_should_skip(uintptr_t inst_ptr) {
     const uint64_t period_us = (dirty_en && fallback_ms > 0)
         ? ((uint64_t)(uint32_t)fallback_ms * 1000ULL)
         : ((uint64_t)(uint32_t)stride * PERFOPT_FRAME_REF_US);
-    const int32_t world_stamp = get_world_players_stamp(frame);
+    int32_t alive_stamp = 0;
+    const int32_t world_stamp = get_world_players_stamp(frame, &alive_stamp);
     const uint64_t dirty_stamp = dirty_en ? compute_hostility_dirty_stamp(inst_ptr, world_stamp) : (uint64_t)(uint32_t)world_stamp;
-    const uint32_t start = (uint32_t)((((key ^ (key >> 17)) * BOTS_SPLITMIX_GAMMA) >> 57) & BOTS_HOSTILITY_MASK);
+    const uint64_t alive_dirty = ((uint64_t)(uint32_t)alive_stamp << 32) ^ __atomic_load_n(&g_hostility_hook.rem_enemy_epoch, __ATOMIC_RELAXED);
+    const uint32_t start = (uint32_t)((((key ^ (key >> 17)) * BOTS_SPLITMIX_GAMMA) >> 48) & BOTS_HOSTILITY_MASK);
 
     int32_t found_idx = -1;
     int32_t empty_idx = -1;
@@ -414,6 +441,7 @@ static int32_t hostility_should_skip(uintptr_t inst_ptr) {
         g_hostility_slots[dst].last_us = (now_us > phase_off) ? (now_us - phase_off) : now_us;
         g_hostility_slots[dst].last_world_stamp = world_stamp;
         g_hostility_slots[dst].last_dirty_stamp = dirty_stamp;
+        g_hostility_slots[dst].last_alive_dirty = alive_dirty;
         ++g_hostility_hook.executed;
         return 0;
     }
@@ -422,11 +450,22 @@ static int32_t hostility_should_skip(uintptr_t inst_ptr) {
     const int dirty_changed = dirty_en
         ? (slot->last_dirty_stamp != dirty_stamp)
         : (slot->last_world_stamp != world_stamp);
+    const int alive_rem_changed = (dirty_en && slot->last_alive_dirty != alive_dirty);
     const int use_wall = (dirty_en && fallback_ms > 0) || (perfopt_clock_is_active() != 0u);
     int should_run;
     if (dirty_changed) {
         ++g_hostility_hook.dirty_wakeups;
         should_run = 1;
+    } else if (alive_rem_changed) {
+        const uint32_t stg = (stride > 1) ? (uint32_t)stride : 4u;
+        const uint32_t bucket = (uint32_t)((((key >> 4) * BOTS_KNUTH_MULT32) & 0x7FFFFFFFULL) % (uint64_t)stg);
+        const int32_t age = (int32_t)(frame - slot->last_frame);
+        if (age < 0 || age >= (int32_t)stg || (((frame + bucket) % stg) == 0u)) {
+            ++g_hostility_hook.dirty_wakeups;
+            should_run = 1;
+        } else {
+            should_run = 0;
+        }
     } else if (use_wall) {
         should_run = (now_us < slot->last_us)
             || ((now_us - slot->last_us) >= period_us);
@@ -447,6 +486,7 @@ static int32_t hostility_should_skip(uintptr_t inst_ptr) {
     slot->last_us = now_us;
     slot->last_world_stamp = world_stamp;
     slot->last_dirty_stamp = dirty_stamp;
+    slot->last_alive_dirty = alive_dirty;
     ++g_hostility_hook.executed;
     return 0;
 }

@@ -31,8 +31,8 @@ static const PerfOptPatchDesc kBotRayPatchDesc = {
 #define BOT_RAY_SLOPE_MAX_DIST 0.22f
 #define BOT_RAY_SLOPE_MAX_AGE  16u
 #define BOT_RAY_FLAT_CAP_AGE   64
-#define BOT_RAY_FLAT_DY        0.12f
-#define BOT_RAY_DEFAULT_XZ     0.60f
+#define BOT_RAY_FLAT_DY        0.025f
+#define BOT_RAY_DEFAULT_XZ     0.25f
 
 typedef struct BotCastRayCacheEntry {
     uint64_t key;

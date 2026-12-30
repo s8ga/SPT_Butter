@@ -37,6 +37,7 @@ internal static unsafe class PhysicsSimOpt
     private static bool _suppCaveRegistered;
     private static volatile bool _enabled = true;
     private static int _targetHz = 55;
+    private static int _freshNearTargetHz = 60;
     private static bool _sleepSkipEnabled = true;
     private static int _freshGraceMs = 650;
     private static string _healthDetail = "uninitialized";
@@ -64,6 +65,17 @@ internal static unsafe class PhysicsSimOpt
             int c = Math.Clamp(value, 0, 240);
             _targetHz = c;
             if (_installed) NativeSimd.perfopt_phys_sim_set_target_hz(c);
+        }
+    }
+
+    public static int FreshNearTargetHz
+    {
+        get => _installed ? NativeSimd.perfopt_phys_sim_get_fresh_near_hz() : _freshNearTargetHz;
+        set
+        {
+            int c = Math.Clamp(value, 0, 240);
+            _freshNearTargetHz = c;
+            if (_installed) NativeSimd.perfopt_phys_sim_set_fresh_near_hz(c);
         }
     }
 
@@ -155,9 +167,10 @@ internal static unsafe class PhysicsSimOpt
         }
     }
 
-    public static void Initialize(bool initialEnabled, int targetHz, bool sleepSkipEnabled, int freshGraceMs)
+    public static void Initialize(bool initialEnabled, int targetHz, bool sleepSkipEnabled, int freshGraceMs, int freshNearTargetHz = 60)
     {
         _targetHz = Math.Clamp(targetHz, 0, 240);
+        _freshNearTargetHz = Math.Clamp(freshNearTargetHz, 0, 240);
         _sleepSkipEnabled = sleepSkipEnabled;
         _freshGraceMs = Math.Clamp(freshGraceMs, 0, 5000);
 
@@ -254,6 +267,7 @@ internal static unsafe class PhysicsSimOpt
         TryAddRange(begins, ends, typeof(ShootableQuestLocationObject), "PlayBreakPhysics", null, wlErrs);
         TryAddRange(begins, ends, typeof(MgBelt), "SetPhysicsPartsEnabled", new[] { typeof(bool) }, wlErrs);
         TryAddRange(begins, ends, typeof(EFT.BeltDetachablePart), "Spawn", null, wlErrs);
+        TryAddRange(begins, ends, typeof(global::BrokenDoor), "Breach", null, wlErrs);
 
         if (begins.Count > 0)
         {
@@ -290,6 +304,7 @@ internal static unsafe class PhysicsSimOpt
         }
 
         NativeSimd.perfopt_phys_sim_set_target_hz(_targetHz);
+        NativeSimd.perfopt_phys_sim_set_fresh_near_hz(_freshNearTargetHz);
         NativeSimd.perfopt_phys_sim_set_sleep_skip(_sleepSkipEnabled ? 1 : 0);
         NativeSimd.perfopt_phys_sim_set_fresh_grace_ms(_freshGraceMs);
         _enabled = initialEnabled;
@@ -299,7 +314,7 @@ internal static unsafe class PhysicsSimOpt
         _healthDetail = $"ok (cosmetic_ranges={begins.Count})";
         nuint simSite = 0, suppSite = 0;
         NativeSimd.perfopt_phys_sim_hook_get_stats(null, null, null, null, null, null, null, null, &simSite, &suppSite);
-        Plugin.Log?.LogInfo($"[PhysicsSimOpt] Installed P0 native hooks (SimTail=0x{simSite:X}, SupportRb=0x{suppSite:X}, Hz={_targetHz}, SleepSkip={_sleepSkipEnabled}, GraceMs={_freshGraceMs}, CosmeticRanges={begins.Count}, Enabled={_enabled}).");
+        Plugin.Log?.LogInfo($"[PhysicsSimOpt] Installed P0 native hooks (SimTail=0x{simSite:X}, SupportRb=0x{suppSite:X}, Hz={_targetHz}, RagdollHz={_freshNearTargetHz}, SleepSkip={_sleepSkipEnabled}, GraceMs={_freshGraceMs}, CosmeticRanges={begins.Count}, Enabled={_enabled}).");
     }
 
     internal static void SetRaidActive(bool inRaid)
@@ -357,6 +372,7 @@ internal static unsafe class PhysicsSimOpt
         {
             mutators.BindBool("perfopt:PhysicsSimOpt.Enabled", () => Enabled, v => Enabled = v);
             mutators.BindInt("perfopt:PhysicsSimOpt.TargetHz", () => TargetHz, v => TargetHz = v);
+            mutators.BindInt("perfopt:PhysicsSimOpt.FreshNearTargetHz", () => FreshNearTargetHz, v => FreshNearTargetHz = v);
             mutators.BindBool("perfopt:PhysicsSimOpt.SleepSkipEnabled", () => SleepSkipEnabled, v => SleepSkipEnabled = v);
             mutators.BindInt("perfopt:PhysicsSimOpt.FreshGraceMs", () => FreshGraceMs, v => FreshGraceMs = v);
         }
@@ -374,6 +390,7 @@ internal static unsafe class PhysicsSimOpt
                 enabled = PhysicsSimOpt.Enabled,
                 healthy = IsHealthy,
                 target_hz = TargetHz,
+                fresh_near_hz = FreshNearTargetHz,
                 sleep_skip_enabled = SleepSkipEnabled,
                 fresh_grace_ms = FreshGraceMs,
                 sim_site = NativeHookHelper.FormatAddress(simSite),

@@ -309,14 +309,25 @@ int perfopt_run_part5_wave5_adaptive(void) {
         _aligned_free(px); _aligned_free(py); _aligned_free(pz); _aligned_free(pr);
         _aligned_free(fl); _aligned_free(tier); _aligned_free(vmask);
 
-        /* Verify BOT_LATE_FLAG_SUBPIXEL_FAR_VIS vs BOT_LATE_FLAG_IN_OPTIC on FBBIK & VisualPass */
+        /* Verify BOT_LATE_FLAG_SUBPIXEL_FAR_VIS vs BOT_LATE_FLAG_IN_OPTIC on IkBatch, FBBIK, ArmsLate & VisualPass */
+        uint8_t* p_ik = alloc_near_rwx((uintptr_t)&perfopt_ik_batch_hook_install);
         uint8_t* p_fbbik = alloc_near_rwx((uintptr_t)&perfopt_fbbik_hook_install);
+        uint8_t* p_arms = alloc_near_rwx((uintptr_t)&perfopt_arms_late_hook_install);
         uint8_t* p_vp = alloc_near_rwx((uintptr_t)&perfopt_vpass_hook_install);
-        if (p_fbbik == NULL || p_vp == NULL) {
+        if (p_ik == NULL || p_fbbik == NULL || p_arms == NULL || p_vp == NULL) {
             t2_fails++;
         } else {
             const uintptr_t ik_cb_addr = (uintptr_t)&mock_ik_cb;
+            const uintptr_t arms_cb_addr = (uintptr_t)&mock_trig_cb;
             const uintptr_t vp_cb_addr = (uintptr_t)&mock_vpass_cb;
+
+            memset(p_ik, 0xCC, 256u);
+            uint8_t* qi = p_ik;
+            *qi++ = 0x40u; *qi++ = 0x53u; *qi++ = 0x48u; *qi++ = 0x83u; *qi++ = 0xECu; *qi++ = 0x30u;
+            *qi++ = 0x48u; *qi++ = 0x8Bu; *qi++ = 0xD9u;
+            *qi++ = 0x48u; *qi++ = 0xB8u; memcpy(qi, &ik_cb_addr, 8u); qi += 8u;
+            *qi++ = 0xFFu; *qi++ = 0xD0u;
+            *qi++ = 0x48u; *qi++ = 0x83u; *qi++ = 0xC4u; *qi++ = 0x30u; *qi++ = 0x5Bu; *qi++ = 0xC3u;
 
             memset(p_fbbik, 0xCC, 256u);
             uint8_t* qf = p_fbbik;
@@ -331,6 +342,16 @@ int perfopt_run_part5_wave5_adaptive(void) {
             uint32_t rbx_off = 0xD8u; memcpy(qf, &rbx_off, 4u); qf += 4u;             /* mov rbx, [rsp+0xD8] */
             *qf++ = 0x48u; *qf++ = 0x81u; *qf++ = 0xC4u; memcpy(qf, &sub_c0, 4u); qf += 4u;
             *qf++ = 0x5Fu; *qf++ = 0xC3u;
+
+            memset(p_arms, 0xCC, 256u);
+            uint8_t* qa = p_arms;
+            *qa++ = 0x48u; *qa++ = 0x89u; *qa++ = 0x5Cu; *qa++ = 0x24u; *qa++ = 0x08u;
+            *qa++ = 0x57u; *qa++ = 0x48u; *qa++ = 0x83u; *qa++ = 0xECu; *qa++ = 0x30u;
+            *qa++ = 0x48u; *qa++ = 0x8Bu; *qa++ = 0xD9u;
+            *qa++ = 0x48u; *qa++ = 0xB8u; memcpy(qa, &arms_cb_addr, 8u); qa += 8u;
+            *qa++ = 0xFFu; *qa++ = 0xD0u;
+            *qa++ = 0x48u; *qa++ = 0x8Bu; *qa++ = 0x5Cu; *qa++ = 0x24u; *qa++ = 0x40u;
+            *qa++ = 0x48u; *qa++ = 0x83u; *qa++ = 0xC4u; *qa++ = 0x30u; *qa++ = 0x5Fu; *qa++ = 0xC3u;
 
             memset(p_vp, 0xCC, 256u);
             uint8_t* qv = p_vp;
@@ -348,15 +369,23 @@ int perfopt_run_part5_wave5_adaptive(void) {
             *qv++ = 0x5Du;                                                            /* pop rbp */
             *qv++ = 0xC3u;                                                            /* ret */
 
+            FlushInstructionCache(GetCurrentProcess(), p_ik, 128u);
             FlushInstructionCache(GetCurrentProcess(), p_fbbik, 128u);
+            FlushInstructionCache(GetCurrentProcess(), p_arms, 128u);
             FlushInstructionCache(GetCurrentProcess(), p_vp, 128u);
 
             typedef void (*FbbikFn)(uintptr_t p, float dt);
             typedef void (*VpFn)(uintptr_t p);
+            FbbikFn f_ik = (FbbikFn)(uintptr_t)p_ik;
             FbbikFn f_fb = (FbbikFn)(uintptr_t)p_fbbik;
+            FbbikFn f_ar = (FbbikFn)(uintptr_t)p_arms;
             VpFn f_vp = (VpFn)(uintptr_t)p_vp;
 
-            if (perfopt_fbbik_hook_install((uintptr_t)p_fbbik) != 1 || perfopt_vpass_hook_install((uintptr_t)p_vp) != 1) {
+            if (perfopt_ik_batch_hook_install((uintptr_t)p_ik) != 1
+                || perfopt_fbbik_hook_install((uintptr_t)p_fbbik) != 1
+                || perfopt_arms_late_hook_install((uintptr_t)p_arms) != 1
+                || perfopt_vpass_hook_install((uintptr_t)p_vp) != 1)
+            {
                 t2_fails++;
             } else {
                 const uintptr_t players[2] = { 0x6000001000ULL, 0x6000002000ULL };
@@ -365,32 +394,47 @@ int perfopt_run_part5_wave5_adaptive(void) {
                     (uint8_t)((1u << 3) | (1u << 6) | (1u << 7))  /* IN_OPTIC overrides SUBPIXEL */
                 };
                 perfopt_bot_late_sync_bots(2, players, bflags);
+                perfopt_bot_late_set_visible_period_us(0u);
+                perfopt_ik_batch_hook_set_enabled(1);
                 perfopt_fbbik_hook_set_enabled(1);
+                perfopt_arms_late_hook_set_enabled(1);
                 perfopt_vpass_hook_set_enabled(1);
                 perfopt_driver_reset_clock();
 
-                int sub_fb = 0, sub_vp = 0, opt_fb = 0, opt_vp = 0;
+                int sub_ik = 0, sub_fb = 0, sub_ar = 0, sub_vp = 0;
+                int opt_ik = 0, opt_fb = 0, opt_ar = 0, opt_vp = 0;
                 for (int32_t f = 1; f <= 160; ++f) {
                     perfopt_driver_begin_frame_ex(f, 6250u); /* 1.0 sec @ 160 FPS */
+                    perfopt_bot_late_set_frame((uint32_t)f);
+                    g_mock_ik_calls = 0; f_ik(players[0], 0.00625f); sub_ik += g_mock_ik_calls;
                     g_mock_ik_calls = 0; f_fb(players[0], 0.00625f); sub_fb += g_mock_ik_calls;
+                    g_mock_trig_calls = 0; f_ar(players[0], 0.00625f); sub_ar += g_mock_trig_calls;
                     g_mock_vpass_calls = 0; f_vp(players[0]); sub_vp += g_mock_vpass_calls;
+                    g_mock_ik_calls = 0; f_ik(players[1], 0.00625f); opt_ik += g_mock_ik_calls;
                     g_mock_ik_calls = 0; f_fb(players[1], 0.00625f); opt_fb += g_mock_ik_calls;
+                    g_mock_trig_calls = 0; f_ar(players[1], 0.00625f); opt_ar += g_mock_trig_calls;
                     g_mock_vpass_calls = 0; f_vp(players[1]); opt_vp += g_mock_vpass_calls;
                 }
-                /* Subpixel bot: FBBIK ~62.5 Hz (60..65 calls/s), VisualPass 100% (160 calls/s) */
-                /* In-Optic bot: FBBIK 100% (160 calls/s), VisualPass 100% (160 calls/s) */
-                if (sub_fb < 58 || sub_fb > 66 || sub_vp != 160 || opt_fb != 160 || opt_vp != 160) {
-                    printf("W5_ANGULAR_ADAPTIVE_FAIL: sub_fb=%d sub_vp=%d opt_fb=%d opt_vp=%d\n",
-                           sub_fb, sub_vp, opt_fb, opt_vp);
+                /* In Fidelity (visible_period == 0): IkBatch, FBBIK, ArmsLate, and VisualPass all stay 100% (160/160) */
+                /* In-Optic bot: all four stay 100% (160/160) */
+                if (sub_ik != 160 || sub_fb != 160 || sub_ar != 160 || sub_vp != 160
+                    || opt_ik != 160 || opt_fb != 160 || opt_ar != 160 || opt_vp != 160)
+                {
+                    printf("W5_ANGULAR_ADAPTIVE_FAIL: sub(ik=%d fb=%d ar=%d vp=%d) opt(ik=%d fb=%d ar=%d vp=%d)\n",
+                           sub_ik, sub_fb, sub_ar, sub_vp, opt_ik, opt_fb, opt_ar, opt_vp);
                     t2_fails++;
                 }
 
                 perfopt_driver_reset_clock();
+                perfopt_ik_batch_hook_uninstall();
                 perfopt_fbbik_hook_uninstall();
+                perfopt_arms_late_hook_uninstall();
                 perfopt_vpass_hook_uninstall();
                 perfopt_bot_late_clear_bots();
             }
+            if (p_ik) VirtualFree(p_ik, 0, MEM_RELEASE);
             if (p_fbbik) VirtualFree(p_fbbik, 0, MEM_RELEASE);
+            if (p_arms) VirtualFree(p_arms, 0, MEM_RELEASE);
             if (p_vp) VirtualFree(p_vp, 0, MEM_RELEASE);
         }
         printf("W5_PIXEL_ADAPTIVE_TEST_FAILS=%d\n", t2_fails);
@@ -854,6 +898,110 @@ int perfopt_run_part5_wave5_adaptive(void) {
                         || occ_pgB != occ_pgBa || occ_acB != occ_acBa) {
                         printf("W6_VIS_CAP_TEST_FAIL: occluded a_anim false-wake pgB=%d pgBa=%d acB=%d acBa=%d (exp <=50 & equal)\n",
                                occ_pgB, occ_pgBa, occ_acB, occ_acBa);
+                        w6_fails++;
+                    }
+                }
+
+                /* Anti-hand-twitch fail-safe: if UnityAnimFilter is disabled while visible_period_us > 0,
+                   FBBIK & ArmsLate must immediately fail-open to 100% on the very same frame instead of desyncing. */
+                {
+                    animB[0x1A1u] = 1u;
+                    animBa[0x1A1u] = 1u;
+                    late_fl[1] = (uint8_t)(BOT_LATE_FLAG_AI | BOT_LATE_FLAG_DIST_GT_8M | BOT_LATE_FLAG_SUBPIXEL_FAR_VIS);
+                    pk_arr[1] = pB;
+                    t_arr[1] = PERFOPT_TIER_VISIBLE_CAPPED;
+                    perfopt_driver_reset_clock();
+                    perfopt_unity_anim_filter_set_enabled(1);
+                    perfopt_unity_anim_filter_set_visible_period_us(16667u);
+                    perfopt_bot_late_set_visible_period_us(16667u);
+                    perfopt_bot_late_sync_bots(2, p_arr, late_fl);
+                    perfopt_unity_anim_filter_sync_bots_ex(2, b_arr, a_arr, NULL, NULL, pk_arr, t_arr, k_arr);
+
+                    int verified_failsafe = 0;
+                    for (int32_t f = 1; f <= 30; ++f) {
+                        memset(pg_entries, 0, sizeof(pg_entries));
+                        for (int gi = 0; gi < 3; ++gi) {
+                            *(float*)(pg_entries + gi * 0x50u + 0x08u) = dt_sec;
+                            *(uintptr_t*)(pg_entries + gi * 0x50u + 0x48u) = g_ptrs[gi];
+                        }
+                        for (int gi = 0; gi < 8; ++gi) g_mock_pg_last_dt_by_graph[gi] = -1.0f;
+                        perfopt_driver_begin_frame_ex(f, 5556u);
+                        perfopt_bot_late_set_frame((uint32_t)f);
+                        perfopt_unity_anim_filter_set_frame((uint32_t)f);
+                        f_pg(mgr, 0);
+                        if (g_mock_pg_last_dt_by_graph[1] < 0.0f) {
+                            /* Confirm normal lockstep skips FBBIK/ArmsLate on this frame, then flip filter off */
+                            g_mock_ik_calls = 0; f_fb(pB, 50.0f); int fb_locked = g_mock_ik_calls;
+                            g_mock_trig_calls = 0; f_arms(pB, dt_sec); int ar_locked = g_mock_trig_calls;
+                            perfopt_unity_anim_filter_set_enabled(0);
+                            g_mock_ik_calls = 0; f_fb(pB, 50.0f); int fb_open = g_mock_ik_calls;
+                            g_mock_trig_calls = 0; f_arms(pB, dt_sec); int ar_open = g_mock_trig_calls;
+                            if (fb_locked != 0 || ar_locked != 0 || fb_open != 1 || ar_open != 1) {
+                                printf("W6_VIS_CAP_TEST_FAIL: anti-twitch failsafe locked=(%d,%d) open=(%d,%d)\n",
+                                       fb_locked, ar_locked, fb_open, ar_open);
+                                w6_fails++;
+                            }
+                            verified_failsafe = 1;
+                            break;
+                        }
+                    }
+                    if (!verified_failsafe) {
+                        printf("W6_VIS_CAP_TEST_FAIL: failed to hit skipped frame for anti-twitch failsafe test\n");
+                        w6_fails++;
+                    }
+                }
+
+                /* Real EFT Unity 6 topology check: ArmsAnimator (animBa) has NO PlayableGraph (graph_ptr == 0),
+                   evaluated solely by CollectActiveAnimators. GrounderFBBIK (fbB), EnqueueIK (ikB), VisualPass (vpB),
+                   and ArmsLate (armsB) must STILL freeze in 1:1 lockstep with BodyAnimator (pgB/acB) and acBa
+                   at 60 Hz (~120/360) instead of running FBBIK 360/360 on un-reset bones! */
+                {
+                    uintptr_t b_g_real[2] = { g_ptrs[0], g_ptrs[1] };
+                    uintptr_t a_g_real[2] = { 0u, 0u };
+                    animB[0x1A1u] = 1u;
+                    animBa[0x1A1u] = 1u;
+                    late_fl[1] = (uint8_t)(BOT_LATE_FLAG_AI | BOT_LATE_FLAG_DIST_GT_8M | BOT_LATE_FLAG_SUBPIXEL_FAR_VIS);
+                    pk_arr[1] = pB;
+                    t_arr[1] = PERFOPT_TIER_VISIBLE_CAPPED;
+                    perfopt_driver_reset_clock();
+                    perfopt_unity_anim_filter_set_enabled(1);
+                    perfopt_unity_anim_filter_set_visible_period_us(16667u);
+                    perfopt_bot_late_set_visible_period_us(16667u);
+                    perfopt_bot_late_sync_bots(2, p_arr, late_fl);
+                    perfopt_unity_anim_filter_sync_bots_ex(2, b_arr, a_arr, b_g_real, a_g_real, pk_arr, t_arr, k_arr);
+
+                    int real_pgB = 0, real_fbB = 0, real_lock_err = 0;
+                    for (int32_t f = 1; f <= 360; ++f) {
+                        memset(pg_entries, 0, sizeof(pg_entries));
+                        for (int gi = 0; gi < 2; ++gi) {
+                            *(float*)(pg_entries + gi * 0x50u + 0x08u) = dt_sec;
+                            *(uintptr_t*)(pg_entries + gi * 0x50u + 0x48u) = g_ptrs[gi];
+                        }
+                        for (int gi = 0; gi < 8; ++gi) g_mock_pg_last_dt_by_graph[gi] = -1.0f;
+                        perfopt_driver_begin_frame_ex(f, 5556u);
+                        perfopt_bot_late_set_frame((uint32_t)f);
+                        perfopt_unity_anim_filter_set_frame((uint32_t)f);
+                        f_pg(mgr, 0);
+                        int pgB = (g_mock_pg_last_dt_by_graph[1] >= 0.0f);
+                        int acB = (f_ac((uintptr_t)animB, 1u) == 1);
+                        int acBa = (f_ac((uintptr_t)animBa, 1u) == 1);
+                        g_mock_vpass_calls = 0; f_vp(pB); int vpB = g_mock_vpass_calls;
+                        g_mock_ik_calls = 0; f_ik(pB, 50.0f); int ikB = g_mock_ik_calls;
+                        g_mock_ik_calls = 0; f_fb(pB, 50.0f); int fbB = g_mock_ik_calls;
+                        g_mock_trig_calls = 0; f_arms(pB, dt_sec); int armsB = g_mock_trig_calls;
+                        if (pgB) real_pgB++;
+                        if (fbB) real_fbB++;
+                        if (!(pgB == acB && pgB == acBa && pgB == vpB && pgB == ikB && pgB == fbB && pgB == armsB)) {
+                            if (real_lock_err < 5) {
+                                printf("W6_VIS_CAP_TEST_FAIL: null-arms-graph f=%d mismatch (pg=%d ac=%d acA=%d vp=%d ik=%d fb=%d arms=%d)\n",
+                                       f, pgB, acB, acBa, vpB, ikB, fbB, armsB);
+                            }
+                            real_lock_err++;
+                            w6_fails++;
+                        }
+                    }
+                    if (real_pgB < 115 || real_pgB > 125 || real_fbB != real_pgB) {
+                        printf("W6_VIS_CAP_TEST_FAIL: null-arms-graph cadence pgB=%d fbB=%d (exp ~120 & equal)\n", real_pgB, real_fbB);
                         w6_fails++;
                     }
                 }

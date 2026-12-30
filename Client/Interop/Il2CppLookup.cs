@@ -122,7 +122,22 @@ internal static unsafe class Il2CppLookup
         IntPtr fieldPtr = IL2CPP.il2cpp_class_get_field_from_name(classPtr, fieldName);
         if (fieldPtr == IntPtr.Zero && fieldName[0] != '<')
         {
-            fieldPtr = IL2CPP.il2cpp_class_get_field_from_name(classPtr, $"<{fieldName}>k__BackingField");
+            const string backingSuffix = "_k__BackingField";
+            if (fieldName.Length > backingSuffix.Length + 1
+                && fieldName[0] == '_'
+                && fieldName.EndsWith(backingSuffix, StringComparison.Ordinal))
+            {
+                string inner = fieldName.Substring(1, fieldName.Length - 1 - backingSuffix.Length);
+                fieldPtr = IL2CPP.il2cpp_class_get_field_from_name(classPtr, $"<{inner}>k__BackingField");
+                if (fieldPtr == IntPtr.Zero)
+                {
+                    fieldPtr = IL2CPP.il2cpp_class_get_field_from_name(classPtr, inner);
+                }
+            }
+            if (fieldPtr == IntPtr.Zero)
+            {
+                fieldPtr = IL2CPP.il2cpp_class_get_field_from_name(classPtr, $"<{fieldName}>k__BackingField");
+            }
             if (fieldPtr == IntPtr.Zero && fieldName.Length > 1 && fieldName[0] == '_')
             {
                 string trimmed = fieldName.Substring(1);

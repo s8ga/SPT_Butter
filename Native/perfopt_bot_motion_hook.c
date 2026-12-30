@@ -457,18 +457,16 @@ static void limit_motion_xz_dispatch(
     uint32_t stride_mask = 0u;
     if ((fl & BOT_LATE_FLAG_OCCLUDED) != 0) {
         stride_mask = is_static ? LM_STRIDE_MASK_SIXTEENTH : LM_STRIDE_MASK_EIGHTH;
-    } else if ((fl & BOT_LATE_FLAG_DIST_GT_8M) != 0) {
-        if ((fl & BOT_LATE_FLAG_COMBAT) == 0) {
-            stride_mask = is_static ? LM_STRIDE_MASK_EIGHTH : LM_STRIDE_MASK_QUARTER;
-        } else if (bounded && (fl & BOT_LATE_FLAG_DIST_GE_30M) != 0) {
-            stride_mask = is_static ? LM_STRIDE_MASK_EIGHTH : LM_STRIDE_MASK_QUARTER;
-        } else if (bounded && (fl & BOT_LATE_FLAG_DIST_GE_15M) != 0) {
-            stride_mask = is_static ? LM_STRIDE_MASK_QUARTER : LM_STRIDE_MASK_HALF;
-        } else if (is_static) {
-            stride_mask = LM_STRIDE_MASK_QUARTER;
+    } else if (is_static) {
+        if ((fl & BOT_LATE_FLAG_DIST_GT_8M) != 0) {
+            if ((fl & BOT_LATE_FLAG_COMBAT) == 0 || (bounded && (fl & BOT_LATE_FLAG_DIST_GE_30M) != 0)) {
+                stride_mask = LM_STRIDE_MASK_EIGHTH;
+            } else {
+                stride_mask = LM_STRIDE_MASK_QUARTER;
+            }
+        } else if ((fl & BOT_LATE_FLAG_COMBAT) == 0) {
+            stride_mask = LM_STRIDE_MASK_HALF;
         }
-    } else if (is_static && (fl & BOT_LATE_FLAG_COMBAT) == 0) {
-        stride_mask = LM_STRIDE_MASK_HALF;
     }
 
     if (stride_mask != 0u) {

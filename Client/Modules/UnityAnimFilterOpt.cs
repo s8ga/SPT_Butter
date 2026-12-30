@@ -24,6 +24,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
     private uint _midStrideMask = 3u;
     private uint _farStrideMask = 7u;
     private uint _visiblePeriodUs = 16667u;
+    private volatile bool _ignoreShadowHwVis = true;
     private bool _pgCaveRegistered;
     private bool _acCaveRegistered;
     private string _healthDetail = "uninitialized";
@@ -88,6 +89,16 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
         }
     }
 
+    public bool IgnoreShadowHwVis
+    {
+        get => _installed ? NativeSimd.perfopt_unity_anim_filter_get_ignore_hw_visible() != 0 : _ignoreShadowHwVis;
+        set
+        {
+            _ignoreShadowHwVis = value;
+            if (_installed) NativeSimd.perfopt_unity_anim_filter_set_ignore_hw_visible(value ? 1 : 0);
+        }
+    }
+
     public static void Initialize(bool initialEnabled, bool filterAiArms = true, int midStrideMask = 3, int farStrideMask = 7)
         => Instance.InitializeCore(initialEnabled, filterAiArms, midStrideMask, farStrideMask);
 
@@ -117,6 +128,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
         NativeSimd.perfopt_unity_anim_filter_set_filter_ai_arms(_filterAiArms ? 1 : 0);
         NativeSimd.perfopt_unity_anim_filter_set_stride_masks(_midStrideMask, _farStrideMask);
         NativeSimd.perfopt_unity_anim_filter_set_visible_period_us(_visiblePeriodUs);
+        NativeSimd.perfopt_unity_anim_filter_set_ignore_hw_visible(_ignoreShadowHwVis ? 1 : 0);
         NativeSimd.perfopt_unity_anim_filter_set_enabled(_userEnabled ? 1 : 0);
         NativeSimd.perfopt_unity_anim_filter_set_raid_active(PerfOptFrameDriver.IsInRaid ? 1 : 0);
         RegisterCodeCaves();
@@ -127,10 +139,10 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
             $"[UnityAnimFilterOpt] Installed PlayableGraph (0x{pgSite:X}) + CollectAnimators (0x{acSite:X}) filter (FilterAiArms={_filterAiArms}, MidMask={_midStrideMask}, FarMask={_farStrideMask}, Enabled={_userEnabled}).");
     }
 
-    public static void SyncBots(int count, nuint* bodyAnims, nuint* armsAnims, nuint* bodyGraphs, nuint* phaseKeys, byte* tiers, byte* buckets)
+    public static void SyncBots(int count, nuint* bodyAnims, nuint* armsAnims, nuint* bodyGraphs, nuint* armsGraphs, nuint* phaseKeys, byte* tiers, byte* buckets)
     {
         if (!Instance._installed) return;
-        NativeSimd.perfopt_unity_anim_filter_sync_bots_ex(count, bodyAnims, armsAnims, bodyGraphs, null, phaseKeys, tiers, buckets);
+        NativeSimd.perfopt_unity_anim_filter_sync_bots_ex(count, bodyAnims, armsAnims, bodyGraphs, armsGraphs, phaseKeys, tiers, buckets);
     }
 
     public static void ClearBots()
@@ -169,6 +181,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
         mutators.BindBool("perfopt:UnityAnimFilter.FilterAiArms", () => FilterAiArms, v => FilterAiArms = v);
         mutators.BindInt("perfopt:UnityAnimFilter.MidStrideMask", () => MidStrideMask, v => MidStrideMask = v);
         mutators.BindInt("perfopt:UnityAnimFilter.FarStrideMask", () => FarStrideMask, v => FarStrideMask = v);
+        mutators.BindBool("perfopt:UnityAnimFilter.IgnoreShadowHwVis", () => IgnoreShadowHwVis, v => IgnoreShadowHwVis = v);
     }
 
     public object CaptureSnapshot()
@@ -189,6 +202,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
             mid_stride_mask = MidStrideMask,
             far_stride_mask = FarStrideMask,
             visible_period_us = VisiblePeriodUs,
+            ignore_shadow_hw_vis = IgnoreShadowHwVis,
             pg_emitted = pgEmit,
             pg_skipped = pgSkip,
             pg_skip_pct = NativeHookHelper.ComputePct(pgSkip, pgEmit + pgSkip),

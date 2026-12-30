@@ -149,7 +149,7 @@ int perfopt_patch_jmp_prologue(uintptr_t site, void* stub_target, uint32_t pro_l
 #define PERFOPT_UNWIND_PHYS_SIM_ALLOC       0x28u
 
 #define PERFOPT_UNWIND_SUPP_RB_SUB_OFF      0x0Fu
-#define PERFOPT_UNWIND_SUPP_RB_END_OFF      0x69u
+#define PERFOPT_UNWIND_SUPP_RB_END_OFF      0x6Eu
 #define PERFOPT_UNWIND_SUPP_RB_ALLOC        0x58u
 
 #define PERFOPT_X64_NOP1       0x90u

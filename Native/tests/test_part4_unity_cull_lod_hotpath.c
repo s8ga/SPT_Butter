@@ -1754,6 +1754,15 @@ int perfopt_run_part4_unity_cull_lod_hotpath(void) {
                            (unsigned long long)g_mock_pg_last_count, g_mock_pg_last_dt_by_graph[2], g_mock_pg_last_dt_by_graph[3]);
                     w3a_fails++;
                 }
+                /* Frame 6: g_ignore_hw_vis=1 must suppress shadow-cascade m_Visible wakeups for anim2 (Tier 2). */
+                perfopt_unity_anim_filter_set_ignore_hw_visible(1);
+                perfopt_unity_anim_filter_set_frame(6u);
+                if (f_ac((uintptr_t)anim2, 1u) != 2) {
+                    printf("W3A_ANIM_FILTER_TEST_FAIL: ignore_hw_vis=1 did not suppress hw wake\n");
+                    w3a_fails++;
+                }
+                perfopt_unity_anim_filter_set_ignore_hw_visible(0);
+                anim2[0x1A1u] = 0u;
                 /* Fence skip when only anim1 (skipped) is submitted -> ScheduleParallelFor not called, fence stays 0 */
                 *(uint64_t*)(mgr + 0xA0u) = 1u;
                 *(uintptr_t*)(pg_entries + 0x48u) = (uintptr_t)g1;

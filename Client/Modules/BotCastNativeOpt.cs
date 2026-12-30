@@ -21,7 +21,7 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
     private IntPtr _castBasePtr = IntPtr.Zero;
     private IntPtr _raycastTargetPtr = IntPtr.Zero;
     private int _maxAgeFrames = 24;
-    private float _maxXzDist = 0.60f;
+    private float _maxXzDist = 0.25f;
 
     public static BotCastNativeOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
@@ -71,7 +71,7 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
         callSite = site;
     }
 
-    public static void Initialize(bool initialEnabled, int maxAgeFrames = 24, float maxXzDist = 0.60f)
+    public static void Initialize(bool initialEnabled, int maxAgeFrames = 24, float maxXzDist = 0.25f)
         => Instance.InitializeCore(initialEnabled, maxAgeFrames, maxXzDist);
 
     private void InitializeCore(bool initialEnabled, int maxAgeFrames, float maxXzDist)

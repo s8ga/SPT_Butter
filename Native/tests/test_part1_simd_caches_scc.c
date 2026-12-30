@@ -569,9 +569,9 @@ int perfopt_run_part1_simd_caches_scc(void) {
                     bot_ray_fails++;
                 }
 
-                /* Hit on flat terrain within 25cm XZ and 7cm Y -> returns cached ground_y = 1.92 and normal_y = 1.0 */
+                /* Hit on flat terrain within 25cm XZ and 2.5cm Y -> returns cached ground_y = 1.92 and normal_y = 1.0 */
                 perfopt_bot_ray_set_frame(204);
-                ray[0] = 100.20f; ray[1] = 2.07f; ray[2] = 50.15f;
+                ray[0] = 100.20f; ray[1] = 2.02f; ray[2] = 50.15f;
                 memset(hit, 0, sizeof(hit));
                 uint8_t r1 = fn(fake_mover, ray, hit);
                 if (r1 != 1 || g_mock_bot_ray_calls != 1 || fabsf(hit[0] - 100.20f) > 1e-4f || fabsf(hit[1] - 1.92f) > 1e-4f || fabsf(hit[2] - 50.15f) > 1e-4f || fabsf(hit[4] - 1.0f) > 1e-4f) {
@@ -587,16 +587,26 @@ int perfopt_run_part1_simd_caches_scc(void) {
                     bot_ray_fails++;
                 }
 
-                /* Move > 60cm XZ -> miss and return 0 invalidates cache */
+                /* Stair down-step check: ddy = -0.05m (> 2.5cm) must MISS immediately and re-raycast */
                 perfopt_bot_ray_set_frame(241);
-                ray[0] = 100.90f; ray[1] = 2.00f; g_mock_bot_ray_ret = 0;
+                ray[0] = 100.05f; ray[1] = 1.95f; ray[2] = 50.05f;
+                g_mock_bot_ray_ret = 1;
+                fn(fake_mover, ray, hit);
+                if (g_mock_bot_ray_calls != 2) {
+                    printf("BOT_RAY_TEST_FAIL: stair ddy=-0.05m failed to miss (calls=%d)\n", g_mock_bot_ray_calls);
+                    bot_ray_fails++;
+                }
+
+                /* Move > 25cm XZ -> miss and return 0 invalidates cache */
+                perfopt_bot_ray_set_frame(242);
+                ray[0] = 100.40f; ray[1] = 1.95f; g_mock_bot_ray_ret = 0;
                 uint8_t r2 = fn(fake_mover, ray, hit);
-                if (r2 != 0 || g_mock_bot_ray_calls != 2) {
+                if (r2 != 0 || g_mock_bot_ray_calls != 3) {
                     printf("BOT_RAY_TEST_FAIL: move miss\n");
                     bot_ray_fails++;
                 }
                 uint8_t r3 = fn(fake_mover, ray, hit);
-                if (r3 != 0 || g_mock_bot_ray_calls != 3) {
+                if (r3 != 0 || g_mock_bot_ray_calls != 4) {
                     printf("BOT_RAY_TEST_FAIL: invalidate check\n");
                     bot_ray_fails++;
                 }
@@ -608,14 +618,14 @@ int perfopt_run_part1_simd_caches_scc(void) {
                 g_mock_bot_normal_y = 0.8660254f;
                 g_mock_bot_normal_z = 0.0f;
                 ray[0] = 101.0f; ray[1] = 2.10f; ray[2] = 50.0f;
-                fn(fake_mover, ray, hit); /* calls=4 */
+                fn(fake_mover, ray, hit); /* calls=5 */
                 ray[0] = 101.10f;
-                fn(fake_mover, ray, hit); /* 10cm -> HIT, calls=4 */
+                fn(fake_mover, ray, hit); /* 10cm -> HIT, calls=5 */
                 ray[0] = 101.15f;
                 memset(hit, 0, sizeof(hit));
-                uint8_t r_slope = fn(fake_mover, ray, hit); /* 15cm <= 22cm -> planar HIT, calls=4 */
+                uint8_t r_slope = fn(fake_mover, ray, hit); /* 15cm <= 22cm -> planar HIT, calls=5 */
                 const float exp_y_bot = 1.92f - (-0.5f * 0.15f) / 0.8660254f;
-                if (r_slope != 1 || g_mock_bot_ray_calls != 4
+                if (r_slope != 1 || g_mock_bot_ray_calls != 5
                     || fabsf(hit[1] - exp_y_bot) > 1e-4f
                     || fabsf(hit[7] - (2.10f - exp_y_bot)) > 1e-4f)
                 {
@@ -624,8 +634,8 @@ int perfopt_run_part1_simd_caches_scc(void) {
                     bot_ray_fails++;
                 }
                 ray[0] = 101.25f;
-                fn(fake_mover, ray, hit); /* 25cm > 22cm on slope -> MISS, calls=5 */
-                if (g_mock_bot_ray_calls != 5) {
+                fn(fake_mover, ray, hit); /* 25cm > 22cm on slope -> MISS, calls=6 */
+                if (g_mock_bot_ray_calls != 6) {
                     printf("BOT_RAY_TEST_FAIL: slope guard >22cm (calls=%d)\n", g_mock_bot_ray_calls);
                     bot_ray_fails++;
                 }
@@ -641,14 +651,14 @@ int perfopt_run_part1_simd_caches_scc(void) {
                     uint64_t m1 = m0 + 512ULL; /* same hash top bits? Just loop until collision */
                     uint64_t m2 = m0;
                     int found = 0;
-                    uint32_t target_b = (uint32_t)(((m0 ^ (m0 >> 17)) * 0x9E3779B97F4A7C15ULL) >> 56) & 511u;
+                    uint32_t target_b = (uint32_t)(((m0 ^ (m0 >> 17)) * 0x9E3779B97F4A7C15ULL) >> 48) & 511u;
                     for (uint64_t k = 2; k < 200000ULL && found < 2; ++k) {
                         uint64_t mk = 0x1000000000000000ULL + k;
                         uint64_t hk = mk ^ ((uint64_t)(uint32_t)0x22446688 * 0x9E3779B97F4A7C15ULL);
-                        uint32_t b = (uint32_t)(((hk ^ (hk >> 17)) * 0x9E3779B97F4A7C15ULL) >> 56) & 511u;
+                        uint32_t b = (uint32_t)(((hk ^ (hk >> 17)) * 0x9E3779B97F4A7C15ULL) >> 48) & 511u;
                         if (found == 0) {
                             uint64_t h0 = m0 ^ ((uint64_t)(uint32_t)0x22446688 * 0x9E3779B97F4A7C15ULL);
-                            target_b = (uint32_t)(((h0 ^ (h0 >> 17)) * 0x9E3779B97F4A7C15ULL) >> 56) & 511u;
+                            target_b = (uint32_t)(((h0 ^ (h0 >> 17)) * 0x9E3779B97F4A7C15ULL) >> 48) & 511u;
                         }
                         if (b == target_b) {
                             if (found == 0) m1 = mk;

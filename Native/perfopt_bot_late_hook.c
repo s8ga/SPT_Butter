@@ -95,6 +95,7 @@ static uint32_t g_current_frame = 0u;
 static uint32_t g_fixed_update_epoch = 1u;
 static int32_t g_bounded_combat = 1;
 static uint32_t g_visible_cap_period_us = 0u; /* 0 = Fidelity default (62.5 Hz subpixel); >0 = Balanced60Hz visible cap */
+static int32_t g_shootdata_shooting_off = -1;
 
 static WovHookState g_wov_hook = {
     .skip_combat = 1,
@@ -187,16 +188,25 @@ PERFOPT_API void perfopt_bot_late_clear_bots(void) {
     perfopt_bot_late_trig_on_clear();
 }
 
-static inline void insert_occluded_player(uintptr_t player_ptr, uint32_t gen, uint8_t flags, uint8_t bucket) {
+static inline void insert_occluded_player(
+    uintptr_t player_ptr,
+    uint32_t gen,
+    uint8_t flags,
+    uint8_t bucket,
+    uintptr_t shoot_data_ptr,
+    uint8_t shooting_warm)
+{
     const uint32_t start = perfopt_hash_key_u64((uint64_t)player_ptr, BOT_LATE_MASK);
     BotOccludedSlot* fallback = NULL;
     for (uint32_t p = 0; p < BOT_LATE_PROBE_LEN; ++p) {
         BotOccludedSlot* e = &g_occluded_players[(start + p) & BOT_LATE_MASK];
         if (e->player_ptr == player_ptr || e->generation != gen) {
             e->player_ptr = player_ptr;
+            e->shoot_data_ptr = shoot_data_ptr;
             e->generation = gen;
             e->flags = flags;
             e->bucket = bucket;
+            e->shooting_warm = shooting_warm;
             return;
         }
         if (fallback == NULL) {
@@ -205,16 +215,24 @@ static inline void insert_occluded_player(uintptr_t player_ptr, uint32_t gen, ui
     }
     if (fallback != NULL) {
         fallback->player_ptr = player_ptr;
+        fallback->shoot_data_ptr = shoot_data_ptr;
         fallback->generation = gen;
         fallback->flags = flags;
         fallback->bucket = bucket;
+        fallback->shooting_warm = shooting_warm;
     }
 }
 
-PERFOPT_API void perfopt_bot_late_sync_bots(
+PERFOPT_API void perfopt_bot_late_set_shoot_offset(int32_t shootdata_shooting_off) {
+    __atomic_store_n(&g_shootdata_shooting_off, (shootdata_shooting_off > 0) ? shootdata_shooting_off : -1, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API void perfopt_bot_late_sync_bots_ex(
     int32_t count,
     const uintptr_t* player_ptrs,
-    const uint8_t* flags)
+    const uint8_t* flags,
+    const uintptr_t* shoot_data_ptrs,
+    const uint8_t* shooting_warm)
 {
     uint32_t gen = g_bot_table_gen + 1u;
     if (gen == 0u) {
@@ -232,9 +250,29 @@ PERFOPT_API void perfopt_bot_late_sync_bots(
         if (p == 0) continue;
         const uint8_t fl = flags[i];
         if ((fl & (BOT_LATE_FLAG_AI | BOT_LATE_FLAG_OCCLUDED)) != 0) {
-            insert_occluded_player(p, gen, fl, (uint8_t)((uint32_t)i & 7u));
+            const uintptr_t sd = (shoot_data_ptrs != NULL) ? shoot_data_ptrs[i] : 0u;
+            const uint8_t warm = (shooting_warm != NULL) ? shooting_warm[i] : 0u;
+            insert_occluded_player(p, gen, fl, (uint8_t)((uint32_t)i & 7u), sd, warm);
         }
     }
+}
+
+PERFOPT_API void perfopt_bot_late_sync_bots(
+    int32_t count,
+    const uintptr_t* player_ptrs,
+    const uint8_t* flags)
+{
+    perfopt_bot_late_sync_bots_ex(count, player_ptrs, flags, NULL, NULL);
+}
+
+static inline int is_slot_shooting_active(const BotOccludedSlot* slot) {
+    if (slot == NULL) return 0;
+    if (slot->shooting_warm != 0u) return 1;
+    const int32_t off = __atomic_load_n(&g_shootdata_shooting_off, __ATOMIC_RELAXED);
+    if (off > 0 && slot->shoot_data_ptr != 0u) {
+        return *(const uint8_t*)(slot->shoot_data_ptr + (uintptr_t)off) != 0u;
+    }
+    return 0;
 }
 
 static inline const BotOccludedSlot* find_occluded_player(uintptr_t player_ptr, uint32_t gen) {
@@ -275,12 +313,6 @@ static void wov_passthrough(uintptr_t fc, uintptr_t vtable) {
 
 #define WOV_STRIDE_FAR_MASK       7u
 #define WOV_STRIDE_CLOSE_MASK     1u
-#define SUBPIXEL_VIS_PERIOD_US    16000u /* 62.5 Hz bone-solver cadence for far unscoped visible AI in AngularAdaptive */
-
-static inline uint32_t effective_vis_solver_period_us(void) {
-    const uint32_t v = __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED);
-    return (v > 0u) ? v : SUBPIXEL_VIS_PERIOD_US;
-}
 
 static inline int bot_late_should_run_cadence(
     uintptr_t player_ptr,
@@ -326,39 +358,61 @@ static void wov_dispatch(uintptr_t fc, uintptr_t vtable) {
     wov_passthrough(fc, vtable);
 }
 
-static int32_t ik_tier_should_skip(IkTierHookState* state, uintptr_t player_ptr, float dist) {
+static int32_t ik_enqueue_should_skip(uintptr_t player_ptr, float dist) {
     (void)dist;
     const BotOccludedSlot* slot = find_occluded_player(player_ptr, g_bot_table_gen);
     if (slot != NULL) {
         const uint8_t fl = slot->flags;
         if ((fl & BOT_LATE_FLAG_OCCLUDED) != 0) {
-            ++state->skipped;
+            ++g_ik_batch_hook.skipped;
             return 1;
         }
         if ((fl & (BOT_LATE_FLAG_SUBPIXEL_FAR_VIS | BOT_LATE_FLAG_IN_OPTIC)) == BOT_LATE_FLAG_SUBPIXEL_FAR_VIS) {
-            const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
-            const uint32_t period_us = effective_vis_solver_period_us();
-            if (!bot_late_should_run_cadence(player_ptr, slot->bucket, frame, 1u, period_us)) {
-                ++state->skipped;
-                return 1;
+            const uint32_t vis_p = __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED);
+            if (vis_p > 0u) {
+                const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
+                if (perfopt_unity_anim_filter_can_freeze_visible_ik(player_ptr, frame) != 0) {
+                    ++g_ik_batch_hook.skipped;
+                    return 1;
+                }
             }
         }
     }
-    ++state->hdr.fast_counter;
+    ++g_ik_batch_hook.hdr.fast_counter;
     return 0;
 }
 
-static int32_t ik_enqueue_should_skip(uintptr_t player_ptr, float dist) {
-    return ik_tier_should_skip(&g_ik_batch_hook, player_ptr, dist);
-}
-
 static int32_t fbbik_should_skip(uintptr_t player_ptr, float dist) {
-    return ik_tier_should_skip(&g_fbbik_hook, player_ptr, dist);
+    (void)dist;
+    const BotOccludedSlot* slot = find_occluded_player(player_ptr, g_bot_table_gen);
+    if (slot != NULL) {
+        const uint8_t fl = slot->flags;
+        if ((fl & BOT_LATE_FLAG_OCCLUDED) != 0) {
+            ++g_fbbik_hook.skipped;
+            return 1;
+        }
+        if ((fl & (BOT_LATE_FLAG_SUBPIXEL_FAR_VIS | BOT_LATE_FLAG_IN_OPTIC)) == BOT_LATE_FLAG_SUBPIXEL_FAR_VIS) {
+            const uint32_t vis_p = __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED);
+            if (vis_p > 0u) {
+                const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
+                if (perfopt_unity_anim_filter_can_freeze_visible_ik(player_ptr, frame) != 0) {
+                    ++g_fbbik_hook.skipped;
+                    return 1;
+                }
+            }
+        }
+    }
+    ++g_fbbik_hook.hdr.fast_counter;
+    return 0;
 }
 
 static int32_t vpass_should_skip(uintptr_t player_ptr) {
     const BotOccludedSlot* slot = find_occluded_player(player_ptr, g_bot_table_gen);
     if (slot != NULL && (slot->flags & BOT_LATE_FLAG_AI) != 0) {
+        if (is_slot_shooting_active(slot)) {
+            ++g_vpass_hook.hdr.fast_counter;
+            return 0;
+        }
         const uint8_t fl = slot->flags;
         uint32_t mask = 0u;
         if ((fl & (BOT_LATE_FLAG_OCCLUDED | BOT_LATE_FLAG_DIST_GT_8M)) == (BOT_LATE_FLAG_OCCLUDED | BOT_LATE_FLAG_DIST_GT_8M)) {
@@ -383,7 +437,7 @@ static int32_t vpass_should_skip(uintptr_t player_ptr) {
                 && (fl & (BOT_LATE_FLAG_OCCLUDED | BOT_LATE_FLAG_SUBPIXEL_FAR_VIS | BOT_LATE_FLAG_IN_OPTIC)) == BOT_LATE_FLAG_SUBPIXEL_FAR_VIS)
             {
                 const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
-                if (!bot_late_should_run_cadence(player_ptr, slot->bucket, frame, 1u, vis_p)) {
+                if (perfopt_unity_anim_filter_can_freeze_visible_ik(player_ptr, frame) != 0) {
                     ++g_vpass_hook.skipped;
                     return 1;
                 }
@@ -397,6 +451,10 @@ static int32_t vpass_should_skip(uintptr_t player_ptr) {
 static int32_t arms_late_should_skip(uintptr_t player_ptr) {
     const BotOccludedSlot* slot = find_occluded_player(player_ptr, g_bot_table_gen);
     if (slot != NULL && (slot->flags & BOT_LATE_FLAG_AI) != 0) {
+        if (is_slot_shooting_active(slot)) {
+            ++g_arms_late_hook.hdr.fast_counter;
+            return 0;
+        }
         const uint8_t fl = slot->flags;
         if ((fl & BOT_LATE_FLAG_OCCLUDED) != 0) {
             const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
@@ -410,11 +468,13 @@ static int32_t arms_late_should_skip(uintptr_t player_ptr) {
                 return 1;
             }
         } else if ((fl & (BOT_LATE_FLAG_SUBPIXEL_FAR_VIS | BOT_LATE_FLAG_IN_OPTIC)) == BOT_LATE_FLAG_SUBPIXEL_FAR_VIS) {
-            const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
-            const uint32_t period_us = effective_vis_solver_period_us();
-            if (!bot_late_should_run_cadence(player_ptr, slot->bucket, frame, 1u, period_us)) {
-                ++g_arms_late_hook.skipped;
-                return 1;
+            const uint32_t vis_p = __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED);
+            if (vis_p > 0u) {
+                const uint32_t frame = __atomic_load_n(&g_current_frame, __ATOMIC_RELAXED);
+                if (perfopt_unity_anim_filter_can_freeze_visible_ik(player_ptr, frame) != 0) {
+                    ++g_arms_late_hook.skipped;
+                    return 1;
+                }
             }
         }
     }

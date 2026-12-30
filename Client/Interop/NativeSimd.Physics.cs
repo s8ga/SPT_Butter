@@ -337,6 +337,55 @@ internal static unsafe partial class NativeSimd
     // ShootData.CheckFriendlyFire Combat Linecast Cache (`perfopt_bot_combat_hook.c`)
     // -------------------------------------------------------------------------
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PerfOptFfGuardConfig
+    {
+        public int SdOwnerOff;
+        public int SdPlayerOff;
+        public int SdGameWorldOff;
+        public int SdShootingOff;
+        public int BotMemoryOff;
+        public int BotGroupOff;
+        public int MemGoalEnemyOff;
+        public int EnemyPersonOff;
+        public int PlayerHandsOff;
+        public int PlayerIsDeadOff;
+        public int PlayerIdOff;
+        public int PlayerProfileOff;
+        public int PlayerAiDataOff;
+        public int PlayerBonesOff;
+        public int ProfileInfoOff;
+        public int InfoSideOff;
+        public int AiDataBotOwnerOff;
+        public int PbWeaponRootOff;
+        public int PbBodyTfOff;
+        public int FcWeaponRootOff;
+        public int FcFireportOff;
+        public int GwAliveListOff;
+        public int ListItemsOff;
+        public int ListSizeOff;
+        public int ArrayFirstOff;
+        public int CachedPtrOff;
+        public int WallLosMask;
+        public int PbHeadTfOff;
+        public nuint FirearmCtrlKlass;
+        public nuint AiFirearmCtrlKlass;
+        public nuint MouseLookFn;
+        public nuint MouseLookMi;
+        public nuint TfGetPosFn;
+        public nuint TfGetPosMi;
+        public nuint BfGetPosFn;
+        public nuint BfGetPosMi;
+        public nuint FcGetWdirFn;
+        public nuint FcGetWdirMi;
+        public nuint AiGetWdirFn;
+        public nuint AiGetWdirMi;
+        public nuint LinecastFn;
+        public nuint LinecastMi;
+        public nuint SdEndShootFn;
+        public nuint SdEndShootMi;
+    }
+
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int perfopt_ff_hook_install(nuint checkFfBase);
 
@@ -353,6 +402,48 @@ internal static unsafe partial class NativeSimd
     public static extern int perfopt_ff_hook_get_max_age();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_set_sync_fn(nuint syncFn, nuint syncMi);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_set_guard_config(PerfOptFfGuardConfig* cfg);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_set_wall_mask(int wallLosMask);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int perfopt_ff_aux_hooks_install(nuint shootBase, nuint manualUpdBase);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_aux_hooks_uninstall();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_shoot_hook_get_cave(
+        nuint* outStubAddr,
+        uint* outStubBytes);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_manual_hook_get_cave(
+        nuint* outStubAddr,
+        uint* outStubBytes);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_set_muzzle_guard(
+        int sdPlayerOff,
+        int playerHandsOff,
+        int fcWeaponRootOff,
+        int cachedPtrOff,
+        nuint firearmCtrlKlass,
+        nuint aiFirearmCtrlKlass,
+        nuint mouselookFn,
+        nuint mouselookMi,
+        nuint tfGetPosFn,
+        nuint tfGetPosMi,
+        nuint fcGetWdirFn,
+        nuint fcGetWdirMi,
+        nuint aiGetWdirFn,
+        nuint aiGetWdirMi);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_ff_cache_reset();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -366,6 +457,21 @@ internal static unsafe partial class NativeSimd
         ulong* outHits,
         ulong* outMisses,
         nuint* outSite);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_get_muzzle_stats(
+        ulong* outRefreshes,
+        ulong* outMuzzleChecks,
+        ulong* outMuzzleBlocks);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_ff_hook_get_guard_stats(
+        ulong* outRefreshes,
+        ulong* outMuzzleChecks,
+        ulong* outMuzzleBlocks,
+        ulong* outAllySweepBlocks,
+        ulong* outShootBlocks,
+        ulong* outMidburstAborts);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_ff_hook_get_cave(
@@ -472,6 +578,12 @@ internal static unsafe partial class NativeSimd
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int perfopt_phys_sim_get_target_hz();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sim_set_fresh_near_hz(int hz);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int perfopt_phys_sim_get_fresh_near_hz();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_phys_sim_set_sleep_skip(int enabled);

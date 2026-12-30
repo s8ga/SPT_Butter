@@ -582,6 +582,7 @@ perfopt_stub_support_rb_track_start:
     movss  dword ptr [rsp + 0x44], xmm1
     mov    qword ptr [rsp + 0x48], rax
     mov    rdx, qword ptr [rsp + 0x58]
+    mov    r8d, dword ptr [rsp + 0x44]
     call   qword ptr [rax + 0x08]
     mov    r10, qword ptr [rsp + 0x48]
     movss  xmm1, dword ptr [rsp + 0x44]

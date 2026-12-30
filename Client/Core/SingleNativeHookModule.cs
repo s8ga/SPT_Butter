@@ -93,7 +93,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         }
     }
 
-    public void SetRaidActive(bool inRaid)
+    public virtual void SetRaidActive(bool inRaid)
     {
         if (ActivationMode != NativeHookActivationMode.RaidScoped || !_installed)
         {
@@ -104,7 +104,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         NativeSetEnabled(_userEnabled && inRaid);
     }
 
-    public void RegisterCodeCaves()
+    public virtual void RegisterCodeCaves()
     {
         if (CaveName != null && GetCaveFn != null)
         {

@@ -427,6 +427,12 @@ internal static unsafe partial class NativeSimd
     public static extern uint perfopt_unity_anim_filter_get_visible_period_us();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_unity_anim_filter_set_ignore_hw_visible(int ignore);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int perfopt_unity_anim_filter_get_ignore_hw_visible();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int perfopt_unity_anim_filter_is_installed();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

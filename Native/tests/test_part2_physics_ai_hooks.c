@@ -1,5 +1,124 @@
 #include "tests/bench_common.h"
 
+static int g_mock_ff_sync_calls = 0;
+__declspec(noinline) static void mock_ff_sync_cb(uintptr_t mi) {
+    (void)mi;
+    ++g_mock_ff_sync_calls;
+}
+
+typedef struct MockMgVec3 { float x, y, z; } MockMgVec3;
+typedef struct MockMgTf { uintptr_t pad0[2]; uintptr_t cached; MockMgVec3 pos; } MockMgTf;
+typedef struct MockMgBf { uintptr_t pad0[2]; MockMgVec3 pos; } MockMgBf;
+typedef struct MockMgPb { uintptr_t pad0[2]; uintptr_t cached; uintptr_t weapon_root_bf; uintptr_t body_tf_bf; uintptr_t head_tf_bf; } MockMgPb;
+typedef struct MockMgProfInfo { uintptr_t pad0[2]; int32_t side; } MockMgProfInfo;
+typedef struct MockMgProf { uintptr_t pad0[2]; uintptr_t info; } MockMgProf;
+typedef struct MockMgAiData { uintptr_t pad0[2]; uintptr_t bot_owner; } MockMgAiData;
+typedef struct MockMgFc {
+    uintptr_t klass;
+    uintptr_t pad0[2];
+    uintptr_t weapon_root_tf;
+    uintptr_t fireport_bf;
+    MockMgVec3 wdir;
+} MockMgFc;
+typedef struct MockMgPlayer {
+    uintptr_t pad0[2];
+    uintptr_t cached;
+    uintptr_t hands_ctrl;
+    uint8_t is_dead;
+    uint8_t pad_dead[3];
+    int32_t player_id;
+    uintptr_t profile;
+    uintptr_t aidata;
+    uintptr_t player_bones;
+} MockMgPlayer;
+typedef struct MockMgEnemy { uintptr_t pad0[2]; uintptr_t person; } MockMgEnemy;
+typedef struct MockMgMem { uintptr_t pad0[2]; uintptr_t goal_enemy; } MockMgMem;
+typedef struct MockMgBotOwner { uintptr_t pad0[2]; uintptr_t cached; uintptr_t memory; uintptr_t bots_group; } MockMgBotOwner;
+typedef struct MockMgList { uintptr_t pad0[2]; uintptr_t items; int32_t size; } MockMgList;
+typedef struct MockMgListArr { uintptr_t pad0[4]; uintptr_t elems[16]; } MockMgListArr;
+typedef struct MockMgGw { uintptr_t pad0[2]; uintptr_t cached; uintptr_t alive_list; } MockMgGw;
+typedef struct MockMgShootData {
+    uintptr_t pad0[2];
+    uintptr_t owner;
+    uintptr_t player;
+    uintptr_t gw;
+    uint8_t shooting;
+} MockMgShootData;
+
+static int g_mock_mg_mouselook_calls = 0;
+__declspec(noinline) static void mock_mg_mouselook(uintptr_t player_ptr, uint8_t force, uintptr_t mi) {
+    (void)force; (void)mi;
+    ++g_mock_mg_mouselook_calls;
+    MockMgPlayer* pl = (MockMgPlayer*)player_ptr;
+    MockMgFc* fc = (MockMgFc*)pl->hands_ctrl;
+    MockMgTf* wr = (MockMgTf*)fc->weapon_root_tf;
+    MockMgPb* pb = (MockMgPb*)pl->player_bones;
+    if (pb != NULL && pb->weapon_root_bf != 0u) {
+        wr->pos = ((const MockMgBf*)pb->weapon_root_bf)->pos;
+        if (fc->fireport_bf != 0u) {
+            MockMgBf* fp = (MockMgBf*)fc->fireport_bf;
+            fp->pos.x = wr->pos.x + fc->wdir.x * 0.45f;
+            fp->pos.y = wr->pos.y + fc->wdir.y * 0.45f;
+            fp->pos.z = wr->pos.z + fc->wdir.z * 0.45f;
+        }
+    } else {
+        wr->pos.x += 0.20f;
+    }
+}
+
+__declspec(noinline) static MockMgVec3* mock_mg_get_pos(MockMgVec3* out, uintptr_t tf_ptr, uintptr_t mi) {
+    (void)mi;
+    const MockMgTf* tf = (const MockMgTf*)tf_ptr;
+    *out = tf->pos;
+    return out;
+}
+
+__declspec(noinline) static MockMgVec3* mock_mg_get_bf_pos(MockMgVec3* out, uintptr_t bf_ptr, uintptr_t mi) {
+    (void)mi;
+    const MockMgBf* bf = (const MockMgBf*)bf_ptr;
+    *out = bf->pos;
+    return out;
+}
+
+__declspec(noinline) static MockMgVec3* mock_mg_get_wdir(MockMgVec3* out, uintptr_t fc_ptr, uintptr_t mi) {
+    (void)mi;
+    const MockMgFc* fc = (const MockMgFc*)fc_ptr;
+    *out = fc->wdir;
+    return out;
+}
+
+static int g_mock_mg_wall_blocked = 0;
+__declspec(noinline) static uint8_t mock_mg_linecast(const float* s, const float* e, int32_t mask, int32_t qti, uintptr_t mi) {
+    (void)s; (void)e; (void)mask; (void)qti; (void)mi;
+    return g_mock_mg_wall_blocked ? 1u : 0u;
+}
+
+static int g_mock_mg_shoot_calls = 0;
+__declspec(noinline) static uint8_t mock_mg_shoot_cb(uintptr_t sd, uintptr_t mi) {
+    (void)sd; (void)mi;
+    ++g_mock_mg_shoot_calls;
+    return 1u;
+}
+
+static int g_mock_mg_manual_calls = 0;
+__declspec(noinline) static void mock_mg_manual_cb(uintptr_t sd, uintptr_t mi) {
+    (void)sd; (void)mi;
+    ++g_mock_mg_manual_calls;
+}
+
+__declspec(noinline) static void mock_mg_end_shoot(uintptr_t sd_ptr, uintptr_t mi) {
+    (void)mi;
+    MockMgShootData* sd = (MockMgShootData*)sd_ptr;
+    sd->shooting = 0u;
+}
+
+static int g_mock_mg_ff_calls = 0;
+__declspec(noinline) static uint8_t mock_mg_ff_cb(uintptr_t self, const float* from, const float* to, uintptr_t mi) {
+    (void)self; (void)from; (void)mi;
+    ++g_mock_mg_ff_calls;
+    return (to != NULL && to[0] > 5.0f) ? 1u : 0u;
+}
+
 /* ============================================================================
  * Part 2: WOV + TriggerSearcher + LocalStatic + DirectApplyMotion + VisualPass + IK/FBBIK + CheckFriendlyFire + CycleMeter
  * ============================================================================ */
@@ -847,9 +966,308 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                         ff_fails++;
                     }
 
+                    /* Cross-frame result == 0 ("clear to shoot") must NOT be reused across frames; same-frame dedup works and sync_fn runs once per miss frame. */
+                    perfopt_ff_hook_set_enabled(1);
+                    g_mock_ff_ret = 0;
+                    g_mock_ff_sync_calls = 0;
+                    perfopt_ff_hook_set_sync_fn((uintptr_t)&mock_ff_sync_cb, 0x1111ULL);
+                    perfopt_ff_hook_set_max_age(2);
+                    perfopt_ff_cache_reset();
+                    perfopt_ff_hook_set_frame(200);
+                    g_mock_ff_calls = 0;
+                    uint8_t c0 = f_ff(selfA, from, to, 0); /* miss -> calls=1, sync=1 */
+                    uint8_t c1 = f_ff(selfA, from, to, 0); /* same-frame clear -> hit, calls=1, sync=1 */
+                    perfopt_ff_hook_set_frame(201);
+                    uint8_t c2 = f_ff(selfA, from, to, 0); /* next frame clear -> MUST miss, calls=2, sync=2 */
+                    uint8_t c3 = f_ff(selfA, from, to, 0); /* same frame 201 -> hit, calls=2, sync=2 */
+                    perfopt_ff_hook_set_sync_fn(0u, 0u);
+                    if (c0 != 0 || c1 != 0 || c2 != 0 || c3 != 0 || g_mock_ff_calls != 2 || g_mock_ff_sync_calls != 2) {
+                        printf("FF_HOOK_TEST_FAIL: clear-0frame/sync (c=(%u,%u,%u,%u) calls=%d sync=%d)\n",
+                            c0, c1, c2, c3, g_mock_ff_calls, g_mock_ff_sync_calls);
+                        ff_fails++;
+                    }
+
                     perfopt_ff_hook_uninstall();
                     if (memcmp(ff_fn, orig_ff15, 15u) != 0 || perfopt_ff_hook_is_installed() != 0) {
                         printf("FF_HOOK_TEST_FAIL: uninstall\n"); ff_fails++;
+                    }
+                }
+
+                /* MuzzleGuard + 3-Gate Barrel & Analytic Capsule Guard sub-test */
+                {
+                    uint8_t* mg_page = (uint8_t*)VirtualAlloc(NULL, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+                    if (mg_page == NULL) {
+                        printf("FF_HOOK_TEST_FAIL: mg_page alloc\n"); ff_fails++;
+                    } else {
+                        memset(mg_page, 0xCC, 4096u);
+                        const uintptr_t mg_cb_addr = (uintptr_t)&mock_mg_ff_cb;
+                        uint8_t* mg_fn = mg_page + 0u;
+                        uint8_t* qm = mg_fn;
+                        memcpy(qm, kFfSig, 15u); qm += 15u;
+                        *qm++ = 0x48u; *qm++ = 0xB8u; memcpy(qm, &mg_cb_addr, 8); qm += 8;
+                        *qm++ = 0xFFu; *qm++ = 0xD0u;
+                        *qm++ = 0x48u; *qm++ = 0x8Bu; *qm++ = 0x5Cu; *qm++ = 0x24u; *qm++ = 0x50u;
+                        *qm++ = 0x48u; *qm++ = 0x8Bu; *qm++ = 0x74u; *qm++ = 0x24u; *qm++ = 0x58u;
+                        *qm++ = 0x48u; *qm++ = 0x83u; *qm++ = 0xC4u; *qm++ = 0x40u;
+                        *qm++ = 0x5Fu; *qm++ = 0xC3u;
+                        uint8_t orig_mg15[15]; memcpy(orig_mg15, mg_fn, 15u);
+
+                        /* ShootData.Shoot (10B prologue) mock */
+                        const uintptr_t shoot_cb_addr = (uintptr_t)&mock_mg_shoot_cb;
+                        uint8_t* shoot_fn = mg_page + 512u;
+                        uint8_t* qs = shoot_fn;
+                        *qs++ = 0x48u; *qs++ = 0x89u; *qs++ = 0x5Cu; *qs++ = 0x24u; *qs++ = 0x20u;
+                        *qs++ = 0x57u;
+                        *qs++ = 0x48u; *qs++ = 0x83u; *qs++ = 0xECu; *qs++ = 0x40u;
+                        *qs++ = 0x48u; *qs++ = 0xB8u; memcpy(qs, &shoot_cb_addr, 8); qs += 8;
+                        *qs++ = 0xFFu; *qs++ = 0xD0u;
+                        *qs++ = 0x48u; *qs++ = 0x83u; *qs++ = 0xC4u; *qs++ = 0x40u;
+                        *qs++ = 0x5Fu; *qs++ = 0xC3u;
+                        uint8_t orig_shoot10[10]; memcpy(orig_shoot10, shoot_fn, 10u);
+
+                        /* ShootData.ManualUpdate (13B prologue) mock */
+                        const uintptr_t man_cb_addr = (uintptr_t)&mock_mg_manual_cb;
+                        uint8_t* man_fn = mg_page + 1024u;
+                        uint8_t* qn = man_fn;
+                        *qn++ = 0x40u; *qn++ = 0x53u;
+                        *qn++ = 0x48u; *qn++ = 0x83u; *qn++ = 0xECu; *qn++ = 0x30u;
+                        *qn++ = 0x80u; *qn++ = 0x79u; *qn++ = 0x64u; *qn++ = 0x00u;
+                        *qn++ = 0x48u; *qn++ = 0x8Bu; *qn++ = 0xD9u;
+                        *qn++ = 0x48u; *qn++ = 0xB8u; memcpy(qn, &man_cb_addr, 8); qn += 8;
+                        *qn++ = 0xFFu; *qn++ = 0xD0u;
+                        *qn++ = 0x48u; *qn++ = 0x83u; *qn++ = 0xC4u; *qn++ = 0x30u;
+                        *qn++ = 0x5Bu; *qn++ = 0xC3u;
+                        uint8_t orig_man13[13]; memcpy(orig_man13, man_fn, 13u);
+                        FlushInstructionCache(GetCurrentProcess(), mg_page, 2048u);
+
+                        if (perfopt_ff_hook_install((uintptr_t)mg_fn) != 1
+                            || perfopt_ff_aux_hooks_install((uintptr_t)shoot_fn, (uintptr_t)man_fn) != 1)
+                        {
+                            printf("FF_HOOK_TEST_FAIL: muzzle guard + aux install\n"); ff_fails++;
+                        } else {
+                            typedef uint8_t (*FfFn2)(uintptr_t, const float*, const float*, uintptr_t);
+                            typedef uint8_t (*ShootFn2)(uintptr_t, uintptr_t);
+                            typedef void (*ManFn2)(uintptr_t, uintptr_t);
+                            FfFn2 f_mg = (FfFn2)(uintptr_t)mg_fn;
+                            ShootFn2 f_sh = (ShootFn2)(uintptr_t)shoot_fn;
+                            ManFn2 f_mn = (ManFn2)(uintptr_t)man_fn;
+
+                            const uintptr_t ai_klass = 0xFEED000100001234ULL;
+                            const uintptr_t pmc_klass = 0xFEED000100009999ULL;
+
+                            /* Test 1: Legacy synthetic MouseLook + divergent AIFirearmController fallback */
+                            {
+                                MockMgTf wr_tf = { {0, 0}, 1u, { 1.0f, 1.5f, 0.0f } };
+                                MockMgFc fc = { ai_klass, {0, 0}, (uintptr_t)&wr_tf, 0u, { 1.0f, 0.0f, 0.0f } };
+                                MockMgPlayer pl = { {0, 0}, 1u, (uintptr_t)&fc, 0u, 1, 0u, 0u, 0u };
+                                MockMgShootData sd = { {0, 0}, 0u, (uintptr_t)&pl, 0u, 0u };
+
+                                perfopt_ff_hook_set_muzzle_guard(
+                                    (int32_t)offsetof(MockMgShootData, player),
+                                    (int32_t)offsetof(MockMgPlayer, hands_ctrl),
+                                    (int32_t)offsetof(MockMgFc, weapon_root_tf),
+                                    (int32_t)offsetof(MockMgPlayer, cached),
+                                    0xFEED000000000001ULL,
+                                    ai_klass,
+                                    (uintptr_t)&mock_mg_mouselook, 0u,
+                                    (uintptr_t)&mock_mg_get_pos, 0u,
+                                    (uintptr_t)&mock_mg_get_wdir, 0u,
+                                    (uintptr_t)&mock_mg_get_wdir, 0u);
+                                perfopt_ff_cache_reset();
+                                perfopt_ff_hook_set_frame(300);
+                                g_mock_mg_mouselook_calls = 0;
+                                g_mock_mg_ff_calls = 0;
+
+                                float mg_from[3] = { 1.0f, 1.5f, 0.0f };
+                                float mg_to[3]   = { 1.0f, 1.5f, 10.0f };
+                                uint8_t blocked = f_mg((uintptr_t)&sd, mg_from, mg_to, 0);
+                                uint64_t ref = 0, chk = 0, blk = 0;
+                                perfopt_ff_hook_get_muzzle_stats(&ref, &chk, &blk);
+                                if (blocked != 1u || g_mock_mg_mouselook_calls != 1 || ref != 1u || chk != 1u || blk != 1u
+                                    || fabsf(wr_tf.pos.x - 1.20f) > 1e-4f || g_mock_mg_ff_calls != 1)
+                                {
+                                    printf("FF_HOOK_TEST_FAIL: legacy muzzle guard blk=%u ml=%d ref=%llu chk=%llu mblk=%llu ffc=%d\n",
+                                        blocked, g_mock_mg_mouselook_calls,
+                                        (unsigned long long)ref, (unsigned long long)chk, (unsigned long long)blk, g_mock_mg_ff_calls);
+                                    ff_fails++;
+                                }
+                            }
+
+                            /* Test 2: Full 3-Gate Config: PlayerBones.WeaponRoot lag recovery, point-blank/shoulder/behind-enemy/wall, Shoot() & ManualUpdate() */
+                            {
+                                MockMgBf shooter_pb_wr = { {0, 0}, { 0.0f, 1.40f, 0.0f } };
+                                MockMgBf shooter_body = { {0, 0}, { 0.0f, 0.00f, 0.0f } };
+                                MockMgPb shooter_pb = { {0, 0}, 1u, (uintptr_t)&shooter_pb_wr, (uintptr_t)&shooter_body, 0u };
+                                /* Unparented fc->WeaponRoot lagged 0.80m behind PlayerBones.WeaponRoot before MouseLook(false) */
+                                MockMgTf shooter_fc_wr = { {0, 0}, 1u, { 0.0f, 1.40f, -0.80f } };
+                                MockMgBf shooter_fp = { {0, 0}, { 0.0f, 1.40f, -0.35f } };
+                                MockMgFc shooter_fc = { ai_klass, {0, 0}, (uintptr_t)&shooter_fc_wr, (uintptr_t)&shooter_fp, { 0.0f, 0.0f, 1.0f } };
+                                MockMgProfInfo sc_info = { {0, 0}, 4 }; /* Savage = 4 */
+                                MockMgProf sc_prof = { {0, 0}, (uintptr_t)&sc_info };
+                                MockMgProfInfo pmc_info = { {0, 0}, 1 }; /* Usec = 1 */
+                                MockMgProf pmc_prof = { {0, 0}, (uintptr_t)&pmc_info };
+                                const uintptr_t group5 = 0x55555000ULL;
+
+                                /* Ally Scav */
+                                MockMgBf ally_body = { {0, 0}, { 0.0f, 0.0f, 0.40f } };
+                                MockMgBf ally_head = { {0, 0}, { 0.0f, 1.50f, 0.40f } };
+                                MockMgPb ally_pb = { {0, 0}, 1u, 0u, (uintptr_t)&ally_body, (uintptr_t)&ally_head };
+                                MockMgBotOwner ally_bot = { {0, 0}, 1u, 0u, group5 };
+                                MockMgAiData ally_ai = { {0, 0}, (uintptr_t)&ally_bot };
+                                MockMgPlayer ally_pl = { {0, 0}, 1u, 0u, 0u, {0u, 0u, 0u}, 2, (uintptr_t)&sc_prof, (uintptr_t)&ally_ai, (uintptr_t)&ally_pb };
+
+                                /* GoalEnemy PMC at z=25m */
+                                MockMgBf enemy_body = { {0, 0}, { 0.0f, 0.0f, 25.0f } };
+                                MockMgPb enemy_pb = { {0, 0}, 1u, 0u, (uintptr_t)&enemy_body, 0u };
+                                MockMgPlayer enemy_pl = { {ai_klass, 0}, 1u, 0u, 0u, {0u, 0u, 0u}, 99, (uintptr_t)&pmc_prof, 0u, (uintptr_t)&enemy_pb };
+
+                                MockMgEnemy goal_enemy = { {0, 0}, (uintptr_t)&enemy_pl };
+                                MockMgMem shooter_mem = { {0, 0}, (uintptr_t)&goal_enemy };
+                                MockMgBotOwner shooter_bot = { {0, 0}, 1u, (uintptr_t)&shooter_mem, group5 };
+                                MockMgAiData shooter_ai = { {0, 0}, (uintptr_t)&shooter_bot };
+                                MockMgPlayer shooter_pl = { {ai_klass, 0}, 1u, (uintptr_t)&shooter_fc, 0u, {0u, 0u, 0u}, 1, (uintptr_t)&sc_prof, (uintptr_t)&shooter_ai, (uintptr_t)&shooter_pb };
+                                (void)pmc_klass;
+
+                                MockMgListArr alive_arr = { {0}, { (uintptr_t)&enemy_pl, (uintptr_t)&shooter_pl, (uintptr_t)&ally_pl } };
+                                MockMgList alive_list = { {0, 0}, (uintptr_t)&alive_arr, 3 };
+                                MockMgGw gw = { {0, 0}, 1u, (uintptr_t)&alive_list };
+                                MockMgShootData sd = { {0, 0}, (uintptr_t)&shooter_bot, (uintptr_t)&shooter_pl, (uintptr_t)&gw, 0u };
+
+                                PerfOptFfGuardConfig gcfg;
+                                memset(&gcfg, 0, sizeof(gcfg));
+                                gcfg.sd_owner_off = (int32_t)offsetof(MockMgShootData, owner);
+                                gcfg.sd_player_off = (int32_t)offsetof(MockMgShootData, player);
+                                gcfg.sd_gameworld_off = (int32_t)offsetof(MockMgShootData, gw);
+                                gcfg.sd_shooting_off = (int32_t)offsetof(MockMgShootData, shooting);
+                                gcfg.bot_memory_off = (int32_t)offsetof(MockMgBotOwner, memory);
+                                gcfg.bot_group_off = (int32_t)offsetof(MockMgBotOwner, bots_group);
+                                gcfg.mem_goal_enemy_off = (int32_t)offsetof(MockMgMem, goal_enemy);
+                                gcfg.enemy_person_off = (int32_t)offsetof(MockMgEnemy, person);
+                                gcfg.player_hands_off = (int32_t)offsetof(MockMgPlayer, hands_ctrl);
+                                gcfg.player_is_dead_off = (int32_t)offsetof(MockMgPlayer, is_dead);
+                                gcfg.player_id_off = (int32_t)offsetof(MockMgPlayer, player_id);
+                                gcfg.player_profile_off = (int32_t)offsetof(MockMgPlayer, profile);
+                                gcfg.player_aidata_off = (int32_t)offsetof(MockMgPlayer, aidata);
+                                gcfg.player_bones_off = (int32_t)offsetof(MockMgPlayer, player_bones);
+                                gcfg.profile_info_off = (int32_t)offsetof(MockMgProf, info);
+                                gcfg.info_side_off = (int32_t)offsetof(MockMgProfInfo, side);
+                                gcfg.aidata_bot_owner_off = (int32_t)offsetof(MockMgAiData, bot_owner);
+                                gcfg.pb_weapon_root_off = (int32_t)offsetof(MockMgPb, weapon_root_bf);
+                                gcfg.pb_body_tf_off = (int32_t)offsetof(MockMgPb, body_tf_bf);
+                                gcfg.pb_head_tf_off = (int32_t)offsetof(MockMgPb, head_tf_bf);
+                                gcfg.fc_weapon_root_off = (int32_t)offsetof(MockMgFc, weapon_root_tf);
+                                gcfg.fc_fireport_off = (int32_t)offsetof(MockMgFc, fireport_bf);
+                                gcfg.gw_alive_list_off = (int32_t)offsetof(MockMgGw, alive_list);
+                                gcfg.list_items_off = (int32_t)offsetof(MockMgList, items);
+                                gcfg.list_size_off = (int32_t)offsetof(MockMgList, size);
+                                gcfg.array_first_off = (int32_t)offsetof(MockMgListArr, elems);
+                                gcfg.cached_ptr_off = (int32_t)offsetof(MockMgPlayer, cached);
+                                gcfg.wall_los_mask = 1;
+                                gcfg.firearm_ctrl_klass = 0xFEED000000000001ULL;
+                                gcfg.ai_firearm_ctrl_klass = ai_klass;
+                                gcfg.mouselook_fn = (uintptr_t)&mock_mg_mouselook;
+                                gcfg.tf_get_pos_fn = (uintptr_t)&mock_mg_get_pos;
+                                gcfg.bf_get_pos_fn = (uintptr_t)&mock_mg_get_bf_pos;
+                                gcfg.fc_get_wdir_fn = (uintptr_t)&mock_mg_get_wdir;
+                                gcfg.ai_get_wdir_fn = (uintptr_t)&mock_mg_get_wdir;
+                                gcfg.linecast_fn = (uintptr_t)&mock_mg_linecast;
+                                gcfg.sd_end_shoot_fn = (uintptr_t)&mock_mg_end_shoot;
+
+                                perfopt_ff_hook_set_guard_config(&gcfg);
+                                perfopt_ff_cache_reset();
+
+                                float f_from[3] = { 0.0f, 1.40f, 0.0f };
+                                float f_to[3]   = { 0.0f, 1.00f, 25.0f };
+
+                                /* 2a) Point-blank ally at z=0.40m (vanilla blind spot) + lagged fc_wr (0.80m) -> blocked! */
+                                g_mock_mg_wall_blocked = 0;
+                                g_mock_mg_ff_calls = 0;
+                                perfopt_ff_hook_set_frame(400);
+                                uint8_t r_pb = f_mg((uintptr_t)&sd, f_from, f_to, 0);
+                                if (r_pb != 1u || g_mock_mg_ff_calls != 0 || fabsf(shooter_fc_wr.pos.z) > 1e-4f) {
+                                    printf("FF_HOOK_TEST_FAIL: point-blank ally r=%u orig_calls=%d wrz=%.2f\n",
+                                        r_pb, g_mock_mg_ff_calls, shooter_fc_wr.pos.z);
+                                    ff_fails++;
+                                }
+
+                                /* 2b) Ally at 2.5m ahead while enemy at 25m -> blocked even if vanilla orig returns 0 */
+                                ally_body.pos.z = 2.5f; ally_head.pos.z = 2.5f;
+                                perfopt_ff_hook_set_frame(410);
+                                if (f_mg((uintptr_t)&sd, f_from, f_to, 0) != 1u) {
+                                    printf("FF_HOOK_TEST_FAIL: mid-ray ally 2.5m not blocked\n"); ff_fails++;
+                                }
+
+                                /* 2b2) High shot at head height (y=1.62m) on ally -> blocked by BodyTransform..Head capsule! */
+                                {
+                                    float f_high[3] = { 0.0f, 1.40f, 0.0f };
+                                    float t_high[3] = { 0.0f, 2.00f, 8.0f };
+                                    shooter_fc.wdir.y = 0.075f;
+                                    ally_body.pos.y = 0.0f; ally_head.pos.y = 1.50f;
+                                    perfopt_ff_hook_set_frame(415);
+                                    if (f_mg((uintptr_t)&sd, f_high, t_high, 0) != 1u) {
+                                        printf("FF_HOOK_TEST_FAIL: head-height shot not blocked\n"); ff_fails++;
+                                    }
+                                    shooter_fc.wdir.y = 0.0f;
+                                }
+
+                                /* 2c) Ally behind solid wall -> NOT blocked (wall_los_mask=1) */
+                                g_mock_mg_wall_blocked = 1;
+                                perfopt_ff_hook_set_frame(420);
+                                if (f_mg((uintptr_t)&sd, f_from, f_to, 0) != 0u) {
+                                    printf("FF_HOOK_TEST_FAIL: ally behind wall should not block\n"); ff_fails++;
+                                }
+                                g_mock_mg_wall_blocked = 0;
+
+                                /* 2d) Parallel shoulder ally (x=0.45, z=0) & behind shooter (z=-0.40) -> NOT blocked */
+                                ally_body.pos.x = 0.45f; ally_body.pos.z = 0.0f; ally_head.pos.x = 0.45f; ally_head.pos.z = 0.0f;
+                                perfopt_ff_hook_set_frame(430);
+                                if (f_mg((uintptr_t)&sd, f_from, f_to, 0) != 0u) {
+                                    printf("FF_HOOK_TEST_FAIL: shoulder ally should not block\n"); ff_fails++;
+                                }
+                                ally_body.pos.x = 0.0f; ally_body.pos.z = -0.40f; ally_head.pos.x = 0.0f; ally_head.pos.z = -0.40f;
+                                perfopt_ff_hook_set_frame(440);
+                                if (f_mg((uintptr_t)&sd, f_from, f_to, 0) != 0u) {
+                                    printf("FF_HOOK_TEST_FAIL: behind shooter ally should not block\n"); ff_fails++;
+                                }
+
+                                /* 2e) Ally behind GoalEnemy at z=30.0m -> NOT blocked */
+                                ally_body.pos.x = 0.0f; ally_body.pos.z = 30.0f; ally_head.pos.x = 0.0f; ally_head.pos.z = 30.0f;
+                                perfopt_ff_hook_set_frame(450);
+                                if (f_mg((uintptr_t)&sd, f_from, f_to, 0) != 0u) {
+                                    printf("FF_HOOK_TEST_FAIL: ally behind enemy should not block\n"); ff_fails++;
+                                }
+
+                                /* 2f) Direct ShootData.Shoot() (Gate 2) & mid-burst ShootData.ManualUpdate() (Gate 3) */
+                                ally_body.pos.z = 3.0f; ally_head.pos.z = 3.0f;
+                                g_mock_mg_shoot_calls = 0;
+                                g_mock_mg_manual_calls = 0;
+                                perfopt_ff_hook_set_frame(460);
+                                uint8_t sh_ret = f_sh((uintptr_t)&sd, 0);
+                                sd.shooting = 1u;
+                                perfopt_ff_hook_set_frame(470);
+                                f_mn((uintptr_t)&sd, 0);
+                                uint64_t r2 = 0, c2 = 0, mb2 = 0, sw2 = 0, shb2 = 0, ma2 = 0;
+                                perfopt_ff_hook_get_guard_stats(&r2, &c2, &mb2, &sw2, &shb2, &ma2);
+                                if (sh_ret != 0u || g_mock_mg_shoot_calls != 0 || shb2 != 1u
+                                    || sd.shooting != 0u || g_mock_mg_manual_calls != 0 || ma2 != 1u)
+                                {
+                                    printf("FF_HOOK_TEST_FAIL: aux gates sh_ret=%u sc=%d shb=%llu shooting=%u mc=%d ma=%llu\n",
+                                        sh_ret, g_mock_mg_shoot_calls, (unsigned long long)shb2,
+                                        sd.shooting, g_mock_mg_manual_calls, (unsigned long long)ma2);
+                                    ff_fails++;
+                                }
+                            }
+
+                            perfopt_ff_hook_set_guard_config(NULL);
+                            perfopt_ff_hook_uninstall();
+                            if (memcmp(mg_fn, orig_mg15, 15u) != 0
+                                || memcmp(shoot_fn, orig_shoot10, 10u) != 0
+                                || memcmp(man_fn, orig_man13, 13u) != 0)
+                            {
+                                printf("FF_HOOK_TEST_FAIL: muzzle guard + aux uninstall restore\n"); ff_fails++;
+                            }
+                        }
+                        VirtualFree(mg_page, 0, MEM_RELEASE);
                     }
                 }
             }
@@ -1438,6 +1856,29 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                         w2b1_fails++;
                     }
 
+                    /* Active shooting exemption: occluded >=15m & >=30m combat bots run 100% in VisualPass & ArmsLateUpdate */
+                    {
+                        struct MockW2bShoot { uint8_t pad[8]; uint8_t shooting; } sd_occ15 = { {0}, 1u };
+                        uintptr_t sd_arr[5] = { 0u, 0u, 0u, (uintptr_t)&sd_occ15, 0u };
+                        uint8_t   warm_arr[5] = { 0u, 0u, 0u, 0u, 1u };
+                        perfopt_bot_late_set_shoot_offset((int32_t)offsetof(struct MockW2bShoot, shooting));
+                        perfopt_bot_late_sync_bots_ex(5, b_ptrs, b_flgs, sd_arr, warm_arr);
+                        g_mock_vpass_calls = 0;
+                        g_mock_trig_calls = 0;
+                        for (uint32_t f = 0u; f < 8u; ++f) {
+                            perfopt_bot_late_set_frame(f);
+                            f_vp(p_cbt_occ15);
+                            f_ar(p_cbt_occ30, 0.01f);
+                        }
+                        if (g_mock_vpass_calls != 8 || g_mock_trig_calls != 8) {
+                            printf("W2B1_TEST_FAIL: shooting exemption expected (8,8) got (%d,%d)\n",
+                                g_mock_vpass_calls, g_mock_trig_calls);
+                            w2b1_fails++;
+                        }
+                        perfopt_bot_late_set_shoot_offset(-1);
+                        perfopt_bot_late_sync_bots(5, b_ptrs, b_flgs);
+                    }
+
                     g_mock_trig_calls = 0;
                     for (uint32_t f = 0; f < 8u; ++f) {
                         perfopt_bot_late_set_frame(f);
@@ -1487,9 +1928,14 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                 uint8_t ovm_ok[0x60]; memset(ovm_ok, 0, sizeof(ovm_ok)); *(uintptr_t*)(ovm_ok + 0x10) = 1u;
                 uint8_t pl_15[0x800]; memset(pl_15, 0, sizeof(pl_15)); *(uintptr_t*)(pl_15 + 0x758) = (uintptr_t)ovm_ok;
                 uint8_t pl_30[0x800]; memset(pl_30, 0, sizeof(pl_30)); *(uintptr_t*)(pl_30 + 0x758) = (uintptr_t)ovm_ok;
-                uintptr_t lmp[2] = { (uintptr_t)pl_15, (uintptr_t)pl_30 };
-                uint8_t   lmf[2] = { (uint8_t)(8u | 2u | 4u | 16u), (uint8_t)(8u | 2u | 4u | 16u | 32u) };
-                perfopt_bot_late_sync_bots(2, lmp, lmf);
+                uint8_t pl_occ_30[0x800]; memset(pl_occ_30, 0, sizeof(pl_occ_30)); *(uintptr_t*)(pl_occ_30 + 0x758) = (uintptr_t)ovm_ok;
+                uintptr_t lmp[3] = { (uintptr_t)pl_15, (uintptr_t)pl_30, (uintptr_t)pl_occ_30 };
+                uint8_t   lmf[3] = {
+                    (uint8_t)(8u | 2u | 4u | 16u),
+                    (uint8_t)(8u | 2u | 4u | 16u | 32u),
+                    (uint8_t)(8u | 2u | 4u | 16u | 32u | 1u)
+                };
+                perfopt_bot_late_sync_bots(3, lmp, lmf);
 
                 uintptr_t lms2 = 0;
                 if (perfopt_install_limit_motion_hook((uintptr_t)lm2, 0x40, 0x344, 0x758, 0x4C, &lms2) != 1) {
@@ -1498,6 +1944,7 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                     typedef void (*Lm2Fn)(uintptr_t, float*, float, float, uintptr_t);
                     Lm2Fn f_lm2 = (Lm2Fn)(uintptr_t)lm2;
                     float motv[3] = { 0.03f, 0.0f, -0.05f };
+                    float mot0[3] = { 0.0f, 0.0f, 0.0f };
                     float* velp = (float*)(fake_mc2 + 0x344);
                     g_mock_lm_calls = 0; g_mock_lm_arg_err = 0;
                     *(uintptr_t*)(fake_mc2 + 0x40) = (uintptr_t)pl_15;
@@ -1505,9 +1952,8 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                         perfopt_bot_late_set_frame(f);
                         f_lm2((uintptr_t)fake_mc2, motv, 0.01f, 0.001f, 0xBEEFCAFE11223344ULL);
                     }
-                    if (g_mock_lm_calls != 4 || fabsf(velp[0] - 3.0f) > 1e-4f || fabsf(velp[2] + 5.0f) > 1e-4f) {
-                        printf("W2B1_TEST_FAIL: lm2 15..30m combat expected 4/8 & exact vel (calls=%d v=%.2f)\n",
-                            g_mock_lm_calls, velp[0]);
+                    if (g_mock_lm_calls != 8) {
+                        printf("W2B1_TEST_FAIL: lm2 visible moving 15..30m combat expected 8/8 (got=%d)\n", g_mock_lm_calls);
                         w2b1_fails++;
                     }
                     g_mock_lm_calls = 0;
@@ -1516,8 +1962,39 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                         perfopt_bot_late_set_frame(f);
                         f_lm2((uintptr_t)fake_mc2, motv, 0.01f, 0.001f, 0xBEEFCAFE11223344ULL);
                     }
+                    if (g_mock_lm_calls != 8) {
+                        printf("W2B1_TEST_FAIL: lm2 visible moving >=30m combat expected 8/8 (got=%d)\n", g_mock_lm_calls);
+                        w2b1_fails++;
+                    }
+                    g_mock_lm_calls = 0;
+                    *(uintptr_t*)(fake_mc2 + 0x40) = (uintptr_t)pl_15;
+                    for (uint32_t f = 0; f < 8u; ++f) {
+                        perfopt_bot_late_set_frame(f);
+                        f_lm2((uintptr_t)fake_mc2, mot0, 0.01f, 0.001f, 0xBEEFCAFE11223344ULL);
+                    }
                     if (g_mock_lm_calls != 2) {
-                        printf("W2B1_TEST_FAIL: lm2 >=30m combat expected 2/8 (got=%d)\n", g_mock_lm_calls);
+                        printf("W2B1_TEST_FAIL: lm2 visible static 15..30m expected 2/8 (got=%d)\n", g_mock_lm_calls);
+                        w2b1_fails++;
+                    }
+                    g_mock_lm_calls = 0;
+                    *(uintptr_t*)(fake_mc2 + 0x40) = (uintptr_t)pl_30;
+                    for (uint32_t f = 0; f < 8u; ++f) {
+                        perfopt_bot_late_set_frame(f);
+                        f_lm2((uintptr_t)fake_mc2, mot0, 0.01f, 0.001f, 0xBEEFCAFE11223344ULL);
+                    }
+                    if (g_mock_lm_calls != 1) {
+                        printf("W2B1_TEST_FAIL: lm2 visible static >=30m expected 1/8 (got=%d)\n", g_mock_lm_calls);
+                        w2b1_fails++;
+                    }
+                    g_mock_lm_calls = 0;
+                    *(uintptr_t*)(fake_mc2 + 0x40) = (uintptr_t)pl_occ_30;
+                    for (uint32_t f = 0; f < 16u; ++f) {
+                        perfopt_bot_late_set_frame(f);
+                        f_lm2((uintptr_t)fake_mc2, motv, 0.01f, 0.001f, 0xBEEFCAFE11223344ULL);
+                    }
+                    if (g_mock_lm_calls != 2 || fabsf(velp[0] - 3.0f) > 1e-4f || fabsf(velp[2] + 5.0f) > 1e-4f) {
+                        printf("W2B1_TEST_FAIL: lm2 occluded moving >=30m expected 2/16 & exact vel (calls=%d v=%.2f)\n",
+                            g_mock_lm_calls, velp[0]);
                         w2b1_fails++;
                     }
                     perfopt_uninstall_limit_motion_hook();

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using AnimationSystem;
 using Comfort.Common;
 using EFT;
@@ -22,11 +23,14 @@ internal static unsafe partial class BotAnimCullOpt
         public IntPtr BotPtr;
         public IntPtr PlayerPtr;
         public Transform PlayerTransform;
+        public IntPtr PlayerTransformPtr;
         public IAnimator BodyAnimator;
         public PlayableAnimator PlayableAnim;
+        public PlayableAnimator ArmsPlayableAnim;
         public IPlayableAnimatorCuller PlayableCuller;
         public Animator RealUnityAnimator;
         public Animator RealArmsUnityAnimator;
+        public bool HasSecondaryArmsSlot;
         public AnimatorCullingMode OriginalUnityCullMode;
         public bool HasOriginalUnityCullMode;
         public bool PlayableStrided;
@@ -43,6 +47,8 @@ internal static unsafe partial class BotAnimCullOpt
         public int NextRendererRefreshFrame;
         public int NextMagRefreshFrame;
         public int OccludedScanStreak;
+        public bool WallOccluded;
+        public int LastLosFrame;
         public bool LastVisible;
         public float LastDistSq;
     }
@@ -121,6 +127,26 @@ internal static unsafe partial class BotAnimCullOpt
             RestoreMagVisuals(st);
             var uo = st.Player.TryCast<UnityEngine.Object>();
             if (uo != null && !uo) return;
+
+            bool isDead = (_nativeStateOffsetsValid && playerPtr != IntPtr.Zero && *(byte*)((byte*)playerPtr + _offPlayerIsDead) != 0)
+                || (_nativeStateOffsetsValid && st.BotPtr != IntPtr.Zero && *(byte*)((byte*)st.BotPtr + _offBotIsDead) != 0);
+            if (!isDead)
+            {
+                try
+                {
+                    var hc = st.Player.HealthController;
+                    if (hc != null && !hc.IsAlive) isDead = true;
+                }
+                catch { }
+            }
+            if (isDead)
+            {
+                // Preserve Player.OnDead's EnabledAnimators = 0 and stopped PlayableAnimator on dead corpses.
+                st.PlayableStrided = false;
+                st.CurrentTier = NativeSimd.TierFull;
+                return;
+            }
+
             st.Player.EnabledAnimators = st.OriginalMask;
             if (st.HasOriginalCullMode && st.BodyAnimator != null)
             {
@@ -244,7 +270,17 @@ internal static unsafe partial class BotAnimCullOpt
         Transform pTf = null;
         try { pTf = player.transform; } catch { }
 
-        ResolveAnimators(player, bodyAnim, out PlayableAnimator playableAnim, out IPlayableAnimatorCuller playableCuller, out Animator realUnityAnim, out Animator realArmsUnityAnim, out AnimatorCullingMode origUnityCull, out bool hasOrigUnityCull);
+        ResolveAnimators(
+            player,
+            bodyAnim,
+            out PlayableAnimator playableAnim,
+            out PlayableAnimator armsPlayableAnim,
+            out IPlayableAnimatorCuller playableCuller,
+            out Animator realUnityAnim,
+            out Animator realArmsUnityAnim,
+            out bool hasSecondaryArmsSlot,
+            out AnimatorCullingMode origUnityCull,
+            out bool hasOrigUnityCull);
 
         return new BotTrackedState
         {
@@ -253,11 +289,14 @@ internal static unsafe partial class BotAnimCullOpt
             BotPtr = bot.Pointer,
             PlayerPtr = playerPtr,
             PlayerTransform = pTf,
+            PlayerTransformPtr = pTf != null ? pTf.Pointer : IntPtr.Zero,
             BodyAnimator = bodyAnim,
             PlayableAnim = playableAnim,
+            ArmsPlayableAnim = armsPlayableAnim,
             PlayableCuller = playableCuller,
             RealUnityAnimator = realUnityAnim,
             RealArmsUnityAnimator = realArmsUnityAnim,
+            HasSecondaryArmsSlot = hasSecondaryArmsSlot,
             OriginalUnityCullMode = origUnityCull,
             HasOriginalUnityCullMode = hasOrigUnityCull,
             Bucket = (int)(((ulong)playerPtr >> 4) & 7UL),
@@ -273,33 +312,67 @@ internal static unsafe partial class BotAnimCullOpt
         };
     }
 
+    private static void UnwrapAnimatorSlot(IAnimator slotAnim, out PlayableAnimator playable, out Animator unityAnim)
+    {
+        playable = null;
+        unityAnim = null;
+        if (slotAnim == null) return;
+
+        try
+        {
+            var fap = slotAnim.TryCast<FastAnimatorProcessor>();
+            if (fap != null)
+            {
+                playable = fap._playableAnimator?.TryCast<PlayableAnimator>();
+                if (playable != null)
+                {
+                    unityAnim = playable.outputAnimator;
+                    if (unityAnim == null)
+                    {
+                        unityAnim = playable._animator?.TryCast<UnityAnimatorWrapper>()?.Animator;
+                    }
+                }
+            }
+            if (unityAnim == null)
+            {
+                unityAnim = slotAnim.TryCast<UnityAnimatorWrapper>()?.Animator;
+            }
+        }
+        catch { }
+    }
+
     private static void ResolveAnimators(
         Player player,
         IAnimator bodyAnim,
         out PlayableAnimator playableAnim,
+        out PlayableAnimator armsPlayableAnim,
         out IPlayableAnimatorCuller playableCuller,
         out Animator realUnityAnim,
         out Animator realArmsUnityAnim,
+        out bool hasSecondaryArmsSlot,
         out AnimatorCullingMode origUnityCull,
         out bool hasOrigUnityCull)
     {
         playableAnim = null;
+        armsPlayableAnim = null;
         playableCuller = null;
         realUnityAnim = null;
         realArmsUnityAnim = null;
+        hasSecondaryArmsSlot = false;
         origUnityCull = AnimatorCullingMode.AlwaysAnimate;
         hasOrigUnityCull = false;
 
         try
         {
-            var fap = bodyAnim?.TryCast<FastAnimatorProcessor>();
-            if (fap != null)
-            {
-                playableAnim = fap._playableAnimator?.TryCast<PlayableAnimator>();
-            }
+            UnwrapAnimatorSlot(bodyAnim, out playableAnim, out realUnityAnim);
             if (playableAnim == null && player != null)
             {
                 playableAnim = player.GetComponentInChildren<PlayableAnimator>();
+                if (playableAnim != null && realUnityAnim == null)
+                {
+                    realUnityAnim = playableAnim.outputAnimator
+                        ?? playableAnim._animator?.TryCast<UnityAnimatorWrapper>()?.Animator;
+                }
             }
             if (playableAnim != null)
             {
@@ -310,27 +383,17 @@ internal static unsafe partial class BotAnimCullOpt
 
         try
         {
-            if (playableAnim != null)
-            {
-                realUnityAnim = playableAnim.outputAnimator;
-                if (realUnityAnim == null)
-                {
-                    realUnityAnim = playableAnim._animator?.TryCast<UnityAnimatorWrapper>()?.Animator;
-                }
-            }
-            if (realUnityAnim == null)
-            {
-                realUnityAnim = bodyAnim?.TryCast<UnityAnimatorWrapper>()?.Animator;
-            }
             if (player != null)
             {
                 var anims = player._animators;
-                if (anims != null && anims.Length > 1)
+                if (anims != null && anims.Length > 1 && anims[1] != null)
                 {
-                    Animator armsCandidate = anims[1]?.TryCast<UnityAnimatorWrapper>()?.Animator;
+                    hasSecondaryArmsSlot = true;
+                    UnwrapAnimatorSlot(anims[1], out PlayableAnimator armsPa, out Animator armsCandidate);
                     if (armsCandidate != null && (realUnityAnim == null || armsCandidate.Pointer != realUnityAnim.Pointer))
                     {
                         realArmsUnityAnim = armsCandidate;
+                        armsPlayableAnim = armsPa;
                     }
                 }
             }
@@ -341,6 +404,85 @@ internal static unsafe partial class BotAnimCullOpt
             }
         }
         catch { }
+    }
+
+    private static void RefreshTrackedAnimators(BotTrackedState st)
+    {
+        Player player = st.Player;
+        if (player == null) return;
+
+        bool needsRefresh = st.RealUnityAnimator == null
+            || st.RealUnityAnimator.Pointer == IntPtr.Zero
+            || *(IntPtr*)((byte*)st.RealUnityAnimator.Pointer + _cachedPtrOff) == IntPtr.Zero
+            || st.PlayableAnim == null
+            || st.PlayableAnim.Pointer == IntPtr.Zero
+            || *(IntPtr*)((byte*)st.PlayableAnim.Pointer + _cachedPtrOff) == IntPtr.Zero;
+
+        if (!needsRefresh)
+        {
+            bool curHasArms = false;
+            IAnimator curArmsSlot = null;
+            try
+            {
+                var anims = player._animators;
+                if (anims != null && anims.Length > 1 && anims[1] != null)
+                {
+                    curHasArms = true;
+                    curArmsSlot = anims[1];
+                }
+            }
+            catch { }
+
+            if (curHasArms != st.HasSecondaryArmsSlot)
+            {
+                needsRefresh = true;
+            }
+            else if (curHasArms)
+            {
+                if (st.RealArmsUnityAnimator == null
+                    || st.RealArmsUnityAnimator.Pointer == IntPtr.Zero
+                    || *(IntPtr*)((byte*)st.RealArmsUnityAnimator.Pointer + _cachedPtrOff) == IntPtr.Zero)
+                {
+                    needsRefresh = true;
+                }
+                else
+                {
+                    UnwrapAnimatorSlot(curArmsSlot, out _, out Animator curArmsUnity);
+                    if (curArmsUnity == null || curArmsUnity.Pointer != st.RealArmsUnityAnimator.Pointer)
+                    {
+                        needsRefresh = true;
+                    }
+                }
+            }
+        }
+
+        if (!needsRefresh) return;
+
+        IAnimator latestBody = GetSafeBodyAnimator(player) ?? st.BodyAnimator;
+        st.BodyAnimator = latestBody;
+        ResolveAnimators(
+            player,
+            latestBody,
+            out PlayableAnimator pa,
+            out PlayableAnimator armsPa,
+            out IPlayableAnimatorCuller culler,
+            out Animator uAnim,
+            out Animator uArmsAnim,
+            out bool hasSecArms,
+            out AnimatorCullingMode uCull,
+            out bool hasUCull);
+
+        if (pa != null) st.PlayableAnim = pa;
+        if (culler != null) st.PlayableCuller = culler;
+        if (uAnim != null) st.RealUnityAnimator = uAnim;
+        st.ArmsPlayableAnim = armsPa;
+        st.RealArmsUnityAnimator = uArmsAnim;
+        st.HasSecondaryArmsSlot = hasSecArms;
+        if (!st.HasOriginalUnityCullMode && hasUCull)
+        {
+            st.OriginalUnityCullMode = uCull;
+            st.HasOriginalUnityCullMode = true;
+        }
     }
 
     private static void RestoreAllPlayableGraphs()
@@ -485,12 +627,17 @@ internal static unsafe partial class BotAnimCullOpt
                 in_optic_bots = LastInOpticBots,
                 subpixel_far_vis_bots = LastSubpixelFarVisBots,
                 vis_capped_bots = LastVisCappedBots,
+                shooting_warm_bots = _lastShootingWarmBots,
+                native_state_offsets = _nativeStateOffsetsValid,
                 simd_backend = "SPT_ButterNative.perfopt_classify_bots_dual_v2_avx2",
                 tracked_bots = TrackedBotCount,
                 tier0_full = LastTier0,
                 tier1_mid = LastTier1,
                 tier2_far = LastTier2,
                 occluded_demoted = LastOccludedDemoted,
+                wall_los_occluded = _lastWallLosOccluded,
+                wall_los_checks = Volatile.Read(ref _wallLosChecks),
+                wall_los_rays = Volatile.Read(ref _wallLosRays),
                 mag_visuals_disabled = LastMagVisualsDisabled,
                 playable_strided = stridedCount,
                 playable_evals = PlayableEvalCount,

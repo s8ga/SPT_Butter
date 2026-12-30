@@ -22,6 +22,7 @@ extern void* perfopt_alloc_near_executable_page(uintptr_t anchor);
 
 extern float perfopt_phys_sim_test_step(float step_dt);
 extern void perfopt_phys_sim_test_support_notify(uintptr_t rb_ptr, uintptr_t caller_ret_addr);
+extern void perfopt_phys_sim_test_support_notify_ex(uintptr_t rb_ptr, uintptr_t caller_ret_addr, uint32_t quality_bits);
 extern void perfopt_phys_sim_test_set_grenades(int32_t active);
 extern void perfopt_phys_sim_set_gameworld(uintptr_t gw_ptr);
 extern void perfopt_phys_sim_set_throwable_rb_off(int32_t throwable_rb_off);
@@ -44,6 +45,8 @@ extern void perfopt_phys_sim_set_layout(
 extern void perfopt_phys_sim_set_cosmetic_ranges(const uintptr_t* begins, const uintptr_t* ends, int32_t count);
 extern void perfopt_phys_sim_set_camera(float x, float y, float z, int32_t has_cam);
 extern void perfopt_phys_sim_set_target_hz(int32_t hz);
+extern void perfopt_phys_sim_set_fresh_near_hz(int32_t hz);
+extern int32_t perfopt_phys_sim_get_fresh_near_hz(void);
 extern void perfopt_phys_sim_set_sleep_skip(int32_t enabled);
 extern void perfopt_phys_sim_set_fresh_grace_ms(int32_t ms);
 extern void perfopt_phys_sim_hook_get_stats(
@@ -189,6 +192,11 @@ int perfopt_run_part6_wave6(void) {
                 pdata_fails++;
             }
         }
+        /* SupportRigidbody stub PERFOPT_UNWIND_SUPP_RB_END_OFF exact instruction boundary check */
+        if (memcmp(perfopt_stub_support_rb_track_start + PERFOPT_UNWIND_SUPP_RB_END_OFF - 4u, "\x48\x83\xC4\x58", 4u) != 0) {
+            printf("W6_PDATA_UNWIND_FAIL: PERFOPT_UNWIND_SUPP_RB_END_OFF add rsp, 0x58 mismatch\n");
+            pdata_fails++;
+        }
         printf("W6_PDATA_UNWIND_FAILS=%d\n", pdata_fails);
         fails += pdata_fails;
     }
@@ -323,6 +331,130 @@ int perfopt_run_part6_wave6(void) {
             p0_fails++;
         }
 
+        /* Near-camera (<18m) fresh cosmetic ragdoll:
+         *  - fresh_near_hz = 0: 100% uncapped full frame rate (clamped <= 33.3ms);
+         *  - fresh_near_hz = 60: bounded ~16.67ms rate during 650ms grace;
+         *  - Backpressure guard: on >=22ms frames, skip consecutive-frame Simulate calls and clamp <= 22.2ms;
+         *  - quality == 0.0f from a non-whitelisted caller counts as cosmetic, quality > 0.0f stays exempt. */
+        {
+            perfopt_driver_reset_clock();
+            perfopt_phys_sim_reset_state();
+            perfopt_phys_sim_set_target_hz(55);
+            perfopt_phys_sim_set_fresh_near_hz(0);
+            perfopt_phys_sim_set_sleep_skip(1);
+            perfopt_phys_sim_set_fresh_grace_ms(650);
+            perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
+            perfopt_phys_sim_test_set_grenades(0);
+            g_mock_rb_sleeping = 0;
+            g_mock_rb_pos[0] = 3.0f; /* < 18m near camera */
+            perfopt_driver_begin_frame_ex(1, 5000u);
+            perfopt_phys_sim_test_support_notify((uintptr_t)&rb1, 0x500100ULL);
+            float fn1 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(2, 5000u);
+            float fn2 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(3, 5000u);
+            float fn3 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(4, 5000u);
+            float fn4 = perfopt_phys_sim_test_step(0.005f);
+            if (fabsf(fn1 - 0.005f) > 1e-5f || fabsf(fn2 - 0.005f) > 1e-5f
+                || fabsf(fn3 - 0.005f) > 1e-5f || fabsf(fn4 - 0.005f) > 1e-5f)
+            {
+                printf("W6_PHYS_SIM_FAIL: near-camera fresh uncapped (%.4f, %.4f, %.4f, %.4f)\n",
+                       fn1, fn2, fn3, fn4);
+                p0_fails++;
+            }
+
+            /* fresh_near_hz = 60 (~16.67ms period): runs f=5, skips f=6..8 at 5ms dt, runs f=9 (~0.020f). */
+            perfopt_driver_reset_clock();
+            perfopt_phys_sim_reset_state();
+            perfopt_phys_sim_set_fresh_near_hz(60);
+            perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
+            perfopt_driver_begin_frame_ex(5, 5000u);
+            perfopt_phys_sim_test_support_notify((uintptr_t)&rb1, 0x500100ULL);
+            float bd1 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(6, 5000u);
+            float bd2 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(7, 5000u);
+            float bd3 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(8, 5000u);
+            float bd4 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(9, 5000u);
+            float bd5 = perfopt_phys_sim_test_step(0.005f);
+            if (bd1 <= 0.0f || bd2 != 0.0f || bd3 != 0.0f || bd4 != 0.0f || fabsf(bd5 - 0.020f) > 0.002f) {
+                printf("W6_PHYS_SIM_FAIL: near-camera fresh bounded 60Hz (%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                       bd1, bd2, bd3, bd4, bd5);
+                p0_fails++;
+            }
+
+            /* 1% Low backpressure guard on heavy frames (>=22ms): never stack consecutive frames,
+             * accumulate true wall-clock dt (clamped <= 0.100f) so low-FPS ragdolls keep 1.0x speed. */
+            perfopt_driver_reset_clock();
+            perfopt_phys_sim_reset_state();
+            perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
+            perfopt_driver_begin_frame_ex(10, 28000u);
+            perfopt_phys_sim_test_support_notify((uintptr_t)&rb1, 0x500100ULL);
+            float bp1 = perfopt_phys_sim_test_step(0.028f); /* runs at 0.028f */
+            perfopt_driver_begin_frame_ex(11, 28000u);
+            float bp2 = perfopt_phys_sim_test_step(0.028f); /* consecutive heavy frame -> MUST skip */
+            perfopt_driver_begin_frame_ex(12, 28000u);
+            float bp3 = perfopt_phys_sim_test_step(0.028f); /* runs full accumulated 0.056f (1.0x real-time) */
+            perfopt_driver_begin_frame_ex(13, 150000u);
+            float bp4 = perfopt_phys_sim_test_step(0.150f); /* consecutive heavy frame -> skip, acc clamped <= 0.100f */
+            perfopt_driver_begin_frame_ex(14, 150000u);
+            float bp5 = perfopt_phys_sim_test_step(0.150f); /* freeze spike clamped <= 0.1001f */
+            if (fabsf(bp1 - 0.028f) > 1e-4f || bp2 != 0.0f || fabsf(bp3 - 0.056f) > 1e-4f
+                || bp4 != 0.0f || bp5 <= 0.099f || bp5 > 0.1001f)
+            {
+                printf("W6_PHYS_SIM_FAIL: backpressure real-time dt (%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                       bp1, bp2, bp3, bp4, bp5);
+                p0_fails++;
+            }
+
+            /* Quality.Low (0.0f) from non-whitelisted caller = cosmetic; quality=1.0f = exempt. */
+            uint64_t se_before = 0, se_mid = 0, se_after = 0;
+            perfopt_phys_sim_hook_get_stats(NULL, NULL, NULL, NULL, NULL, NULL, NULL, &se_before, NULL, NULL);
+            perfopt_phys_sim_test_support_notify_ex((uintptr_t)&rb1, 0x900100ULL, 0x00000000u);
+            perfopt_phys_sim_hook_get_stats(NULL, NULL, NULL, NULL, NULL, NULL, NULL, &se_mid, NULL, NULL);
+            perfopt_phys_sim_test_support_notify_ex((uintptr_t)&rb1, 0x900100ULL, 0x3F800000u);
+            perfopt_phys_sim_hook_get_stats(NULL, NULL, NULL, NULL, NULL, NULL, NULL, &se_after, NULL, NULL);
+            if (se_mid != se_before || se_after != se_before + 1u) {
+                printf("W6_PHYS_SIM_FAIL: quality tagger se=(%llu,%llu,%llu)\n",
+                       (unsigned long long)se_before, (unsigned long long)se_mid, (unsigned long long)se_after);
+                p0_fails++;
+            }
+
+            /* Restore clean state and advance past 650ms grace window -> 55 Hz cap (~18.18ms period). */
+            perfopt_driver_reset_clock();
+            perfopt_phys_sim_reset_state();
+            perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
+            perfopt_driver_begin_frame_ex(13, 5000u);
+            perfopt_phys_sim_test_support_notify((uintptr_t)&rb1, 0x500100ULL);
+            for (int f = 14; f <= 150; ++f) perfopt_driver_begin_frame_ex(f, 5000u);
+            float ag0 = perfopt_phys_sim_test_step(0.005f); /* anchor run after grace expiry */
+            perfopt_driver_begin_frame_ex(151, 5000u);
+            float ag1 = perfopt_phys_sim_test_step(0.005f); /* 5ms < 18.18ms -> skip */
+            perfopt_driver_begin_frame_ex(152, 5000u);
+            float ag2 = perfopt_phys_sim_test_step(0.005f); /* 10ms < 18.18ms -> skip */
+            perfopt_driver_begin_frame_ex(153, 5000u);
+            float ag3 = perfopt_phys_sim_test_step(0.005f); /* 15ms < 18.18ms -> skip */
+            perfopt_driver_begin_frame_ex(154, 5000u);
+            float ag4 = perfopt_phys_sim_test_step(0.005f); /* 20ms >= 18.18ms -> run with 0.020f */
+            if (ag0 <= 0.0f || ag1 != 0.0f || ag2 != 0.0f || ag3 != 0.0f || fabsf(ag4 - 0.020f) > 0.002f) {
+                printf("W6_PHYS_SIM_FAIL: post-grace 55Hz cap (%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                       ag0, ag1, ag2, ag3, ag4);
+                p0_fails++;
+            }
+
+            g_mock_rb_sleeping = 1;
+            perfopt_driver_begin_frame_ex(155, 5000u);
+            float ag_slp = perfopt_phys_sim_test_step(0.005f);
+            if (ag_slp != 0.0f) {
+                printf("W6_PHYS_SIM_FAIL: near-camera settled sleep skip %.4f\n", ag_slp);
+                p0_fails++;
+            }
+            perfopt_phys_sim_set_fresh_near_hz(60);
+        }
+
         /* Reset layout pointers so later tests don't touch stack addresses. */
         perfopt_phys_sim_set_raid_active(0);
         perfopt_phys_sim_set_layout(0, 0x10, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0);
@@ -383,6 +515,23 @@ int perfopt_run_part6_wave6(void) {
         if (hit1 != 1u || miss1 != 0u) {
             printf("W6_HOSTILITY_P3_FAIL: contains hit=%u miss=%u\n", hit1, miss1);
             p3_fails++;
+        }
+
+        /* 250-member group (> old 128 cap) must stay on native scan path without falling back. */
+        {
+            uint8_t big_arr[0x20 + 250 * sizeof(uintptr_t)];
+            memset(big_arr, 0, sizeof(big_arr));
+            uintptr_t* big_elems = (uintptr_t*)(big_arr + 0x20);
+            for (int k = 0; k < 250; ++k) {
+                big_elems[k] = 0x50000ULL + (uintptr_t)k * 8u;
+            }
+            struct MockList2 big_list = { 0, 0, (uintptr_t)big_arr, 250, 1 };
+            uint8_t hit250 = perfopt_hostility_test_contains((uintptr_t)&big_list, big_elems[249]);
+            uint8_t miss250 = perfopt_hostility_test_contains((uintptr_t)&big_list, 0x999999ULL);
+            if (hit250 != 1u || miss250 != 0u) {
+                printf("W6_HOSTILITY_P3_FAIL: 250-member contains hit=%u miss=%u\n", hit250, miss250);
+                p3_fails++;
+            }
         }
 
         perfopt_driver_reset_clock();

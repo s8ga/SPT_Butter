@@ -15,10 +15,21 @@ internal static unsafe partial class NativeSimd
     public static extern void perfopt_bot_late_clear_bots();
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_late_set_shoot_offset(int shootdataShootingOff);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_bot_late_sync_bots(
         int count,
         nuint* playerPtrs,
         byte* flags);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_late_sync_bots_ex(
+        int count,
+        nuint* playerPtrs,
+        byte* flags,
+        nuint* shootDataPtrs,
+        byte* shootingWarm);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_bot_late_set_bounded_combat(int enabled);

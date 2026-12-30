@@ -24,11 +24,11 @@
  *     DirectorManager's persistent array remains unmutated for post-loop flags.
  * ============================================================================ */
 
-#define ANIM_FILTER_MAX_BOTS         128u
-#define ANIM_FILTER_MAX_ENTRIES      256u
-#define ANIM_FILTER_HASH_SLOTS       512u
+#define ANIM_FILTER_MAX_BOTS         512u
+#define ANIM_FILTER_MAX_ENTRIES      1024u
+#define ANIM_FILTER_HASH_SLOTS       2048u
 #define ANIM_FILTER_HASH_MASK        (ANIM_FILTER_HASH_SLOTS - 1u)
-#define ANIM_FILTER_SCRATCH_CAP      1024u
+#define ANIM_FILTER_SCRATCH_CAP      2048u
 #define PLAYABLE_EVAL_ENTRY_SIZE     0x50u
 
 #define ANIM_OFF_VISIBLE             0x1A1u
@@ -114,6 +114,13 @@ typedef struct AnimFilterHashSlot {
     uint16_t entry_idx; /* 1-based index into g_entries[bank] (0 = empty) */
 } AnimFilterHashSlot;
 
+typedef struct AnimPlayerSlot {
+    uintptr_t player_key;
+    uint16_t body_idx;
+    uint16_t arms_idx;
+    uint32_t pad0;
+} AnimPlayerSlot;
+
 typedef struct PgEvalHookState {
     PerfOptStubHeader hdr;
     uintptr_t site;
@@ -146,10 +153,12 @@ typedef struct AnimCollectHookState {
 static AnimFilterEntry g_entries[2][ANIM_FILTER_MAX_ENTRIES];
 static AnimFilterHashSlot g_anim_hash[2][ANIM_FILTER_HASH_SLOTS];
 static AnimFilterHashSlot g_graph_hash[2][ANIM_FILTER_HASH_SLOTS];
+static AnimPlayerSlot g_player_hash[2][ANIM_FILTER_HASH_SLOTS];
 static uint32_t g_entry_count[2] = { 0u, 0u };
 static uint32_t g_active_bank = 0u;
 
 static uint32_t g_anim_frame = 0u;
+static uint32_t g_last_filter_frame = 0u;
 static int32_t g_anim_raid_active = 0;
 static int32_t g_anim_filter_enabled = 1;
 static int32_t g_filter_ai_arms = 1;
@@ -158,6 +167,15 @@ static uint32_t g_far_stride_mask = 7u;
 static uint32_t g_mid_period_us = 25000u; /* 40 Hz */
 static uint32_t g_far_period_us = 50000u; /* 20 Hz */
 static uint32_t g_visible_cap_period_us = 0u; /* 0 = uncapped (16667 us = 60 Hz Balanced60Hz) */
+static int32_t g_ignore_hw_vis = 0;
+
+PERFOPT_API void perfopt_unity_anim_filter_set_ignore_hw_visible(int32_t ignore) {
+    __atomic_store_n(&g_ignore_hw_vis, ignore ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API int32_t perfopt_unity_anim_filter_get_ignore_hw_visible(void) {
+    return __atomic_load_n(&g_ignore_hw_vis, __ATOMIC_ACQUIRE);
+}
 
 PERFOPT_API void perfopt_unity_anim_filter_set_periods_us(uint32_t mid_period_us, uint32_t far_period_us) {
     if (mid_period_us > 250000u) mid_period_us = 250000u;
@@ -216,6 +234,34 @@ static void insert_slot(AnimFilterHashSlot* tbl, uintptr_t key, uint16_t one_bas
     }
 }
 
+static inline const AnimPlayerSlot* lookup_player_slot(const AnimPlayerSlot* tbl, uintptr_t player_key) {
+    if (player_key == 0u) return NULL;
+    const uint32_t start = perfopt_hash_key_u64((uint64_t)player_key, ANIM_FILTER_HASH_MASK);
+    for (uint32_t p = 0u; p < ANIM_FILTER_HASH_SLOTS; ++p) {
+        const AnimPlayerSlot* s = &tbl[(start + p) & ANIM_FILTER_HASH_MASK];
+        if (s->player_key == 0u) return NULL;
+        if (s->player_key == player_key) return s;
+    }
+    return NULL;
+}
+
+static void upsert_player_slot(AnimPlayerSlot* tbl, uintptr_t player_key, uint16_t one_based_idx, uint8_t is_arms) {
+    if (player_key == 0u || one_based_idx == 0u) return;
+    const uint32_t start = perfopt_hash_key_u64((uint64_t)player_key, ANIM_FILTER_HASH_MASK);
+    for (uint32_t p = 0u; p < ANIM_FILTER_HASH_SLOTS; ++p) {
+        AnimPlayerSlot* s = &tbl[(start + p) & ANIM_FILTER_HASH_MASK];
+        if (s->player_key == 0u || s->player_key == player_key) {
+            s->player_key = player_key;
+            if (is_arms != 0u) {
+                s->arms_idx = one_based_idx;
+            } else {
+                s->body_idx = one_based_idx;
+            }
+            return;
+        }
+    }
+}
+
 static void add_anim_entry(
     uint32_t next_bank,
     uint32_t prev_bank,
@@ -257,6 +303,9 @@ static void add_anim_entry(
     if (dst->graph_ptr != 0u) {
         insert_slot(g_graph_hash[next_bank], dst->graph_ptr, one_idx);
     }
+    if (dst->phase_key != 0u) {
+        upsert_player_slot(g_player_hash[next_bank], dst->phase_key, one_idx, dst->is_arms);
+    }
 }
 
 PERFOPT_API void perfopt_unity_anim_filter_set_frame(uint32_t frame) {
@@ -270,11 +319,14 @@ PERFOPT_API void perfopt_unity_anim_filter_clear_bots(void) {
     memset(g_entries[next], 0, sizeof(g_entries[next]));
     memset(g_anim_hash[next], 0, sizeof(g_anim_hash[next]));
     memset(g_graph_hash[next], 0, sizeof(g_graph_hash[next]));
+    memset(g_player_hash[next], 0, sizeof(g_player_hash[next]));
+    __atomic_store_n(&g_last_filter_frame, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_active_bank, next, __ATOMIC_RELEASE);
     g_entry_count[cur] = 0u;
     memset(g_entries[cur], 0, sizeof(g_entries[cur]));
     memset(g_anim_hash[cur], 0, sizeof(g_anim_hash[cur]));
     memset(g_graph_hash[cur], 0, sizeof(g_graph_hash[cur]));
+    memset(g_player_hash[cur], 0, sizeof(g_player_hash[cur]));
 }
 
 PERFOPT_API void perfopt_unity_anim_filter_sync_bots_ex(
@@ -292,6 +344,7 @@ PERFOPT_API void perfopt_unity_anim_filter_sync_bots_ex(
     g_entry_count[next] = 0u;
     memset(g_anim_hash[next], 0, sizeof(g_anim_hash[next]));
     memset(g_graph_hash[next], 0, sizeof(g_graph_hash[next]));
+    memset(g_player_hash[next], 0, sizeof(g_player_hash[next]));
 
     if (count > 0 && body_anims != NULL && tiers != NULL && buckets != NULL) {
         const uint32_t limit = ((uint32_t)count > ANIM_FILTER_MAX_BOTS) ? ANIM_FILTER_MAX_BOTS : (uint32_t)count;
@@ -330,6 +383,7 @@ PERFOPT_API void perfopt_unity_anim_filter_sync_bots(
 }
 
 static inline int entry_is_hw_visible(const AnimFilterEntry* e) {
+    if (__atomic_load_n(&g_ignore_hw_vis, __ATOMIC_RELAXED) != 0) return 0;
     if (e->vis_anim_ptr < 0x10000u) return 0;
     return (*(const uint8_t*)(e->vis_anim_ptr + ANIM_OFF_VISIBLE) != 0u) ? 1 : 0;
 }
@@ -393,6 +447,7 @@ static void playable_eval_filter_dispatch(
 
     ++g_pg_eval.eval_calls;
     const uint32_t cur_frame = __atomic_load_n(&g_anim_frame, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_filter_frame, cur_frame, __ATOMIC_RELAXED);
     const int use_wall = (perfopt_clock_is_active() != 0u);
     const uint64_t now_us = use_wall ? perfopt_effective_clock_us((int32_t)cur_frame) : 0ULL;
     const uint32_t dt_us = use_wall ? perfopt_effective_dt_us() : 0u;
@@ -475,23 +530,28 @@ static int32_t anim_collect_should_skip(uintptr_t anim_rbx) {
         return 0;
     }
 
-    const AnimFilterEntry* e = lookup_slot(bank, g_anim_hash[bank], anim_rbx);
+    const uint32_t cur_frame = __atomic_load_n(&g_anim_frame, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_filter_frame, cur_frame, __ATOMIC_RELAXED);
+
+    AnimFilterEntry* e = lookup_slot(bank, g_anim_hash[bank], anim_rbx);
     const uint32_t vis_period = __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED);
     if (e == NULL || e->tier == PERFOPT_TIER_FULL) {
+        if (e != NULL) e->last_eval_frame = cur_frame;
         ++g_anim_collect.anims_kept;
         return 0;
     }
     if (e->tier == PERFOPT_TIER_VISIBLE_CAPPED) {
         if (vis_period == 0u) {
+            e->last_eval_frame = cur_frame;
             ++g_anim_collect.anims_kept;
             return 0;
         }
     } else if (entry_is_hw_visible(e)) {
+        e->last_eval_frame = cur_frame;
         ++g_anim_collect.anims_kept;
         return 0;
     }
 
-    const uint32_t cur_frame = __atomic_load_n(&g_anim_frame, __ATOMIC_RELAXED);
     int keep;
     if (perfopt_clock_is_active() != 0u) {
         const uint64_t now_us = perfopt_effective_clock_us((int32_t)cur_frame);
@@ -505,10 +565,52 @@ static int32_t anim_collect_should_skip(uintptr_t anim_rbx) {
     }
 
     if (keep) {
+        e->last_eval_frame = cur_frame;
         ++g_anim_collect.anims_kept;
         return 0;
     }
     ++g_anim_collect.anims_skipped;
+    return 1;
+}
+
+int32_t perfopt_unity_anim_filter_is_active_on_frame(uint32_t frame) {
+    if (__atomic_load_n(&g_anim_raid_active, __ATOMIC_ACQUIRE) == 0
+        || __atomic_load_n(&g_anim_filter_enabled, __ATOMIC_ACQUIRE) == 0
+        || (!g_pg_eval.installed && !g_anim_collect.installed))
+    {
+        return 0;
+    }
+    return (__atomic_load_n(&g_last_filter_frame, __ATOMIC_RELAXED) == frame) ? 1 : 0;
+}
+
+int32_t perfopt_unity_anim_filter_can_freeze_visible_ik(uintptr_t player_ptr, uint32_t frame) {
+    if (player_ptr == 0u
+        || !g_pg_eval.installed
+        || !g_anim_collect.installed
+        || __atomic_load_n(&g_visible_cap_period_us, __ATOMIC_RELAXED) == 0u
+        || perfopt_unity_anim_filter_is_active_on_frame(frame) == 0)
+    {
+        return 0;
+    }
+
+    const uint32_t bank = __atomic_load_n(&g_active_bank, __ATOMIC_ACQUIRE);
+    const AnimPlayerSlot* ps = lookup_player_slot(g_player_hash[bank], player_ptr);
+    if (ps == NULL || ps->body_idx == 0u) {
+        return 0;
+    }
+
+    const AnimFilterEntry* body = &g_entries[bank][ps->body_idx - 1u];
+    if (body->tier != PERFOPT_TIER_VISIBLE_CAPPED || body->last_eval_frame == frame) {
+        return 0;
+    }
+
+    if (ps->arms_idx != 0u) {
+        const AnimFilterEntry* arms = &g_entries[bank][ps->arms_idx - 1u];
+        if (arms->last_eval_frame == frame) {
+            return 0;
+        }
+    }
+
     return 1;
 }
 
@@ -555,6 +657,7 @@ static void update_runtime_gates(void) {
 PERFOPT_API void perfopt_unity_anim_filter_uninstall(void) {
 #ifdef _WIN32
     __atomic_store_n(&g_anim_raid_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ignore_hw_vis, 0, __ATOMIC_RELEASE);
     update_runtime_gates();
     if (g_anim_collect.installed) {
         perfopt_unpatch_bytes_rw(g_anim_collect.site, g_anim_collect.orig12, AC_PATCH_LEN);

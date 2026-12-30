@@ -32,10 +32,13 @@
 #define PHYS_SIM_MAX_COSMETIC_RANGES 16u
 #define PHYS_SIM_SUPPORT_PRO_LEN    10u
 #define PHYS_SIM_DEFAULT_HZ         55
+#define PHYS_SIM_DEFAULT_RAGDOLL_HZ 60
 #define PHYS_SIM_DEFAULT_GRACE_MS   650
 #define PHYS_SIM_DEFAULT_SLEEP_MS   200
 #define PHYS_SIM_DEFAULT_NEAR_DIST  18.0f
 #define PHYS_SIM_MAX_STEP_DT        0.033333f
+#define PHYS_SIM_MAX_RAGDOLL_DT     0.100000f
+#define PHYS_SIM_BACKPRESSURE_DT_US 22000u
 
 #define RB_FLAG_EXEMPT              1u
 
@@ -74,6 +77,8 @@ typedef struct PhysSimHookState {
     float cam_z;
     int32_t has_cam;
     int32_t target_hz;
+    int32_t fresh_near_hz;
+    int32_t last_exec_frame;
     int32_t sleep_skip_enabled;
     int32_t fresh_grace_ms;
     int32_t in_raid;
@@ -127,6 +132,8 @@ static const uint8_t kSupportRbPrologue10[PHYS_SIM_SUPPORT_PRO_LEN] = {
 
 static PhysSimHookState g_phys_sim = {
     .target_hz = PHYS_SIM_DEFAULT_HZ,
+    .fresh_near_hz = PHYS_SIM_DEFAULT_RAGDOLL_HZ,
+    .last_exec_frame = -1000,
     .sleep_skip_enabled = 1,
     .fresh_grace_ms = PHYS_SIM_DEFAULT_GRACE_MS,
     .near_dist_sq = PHYS_SIM_DEFAULT_NEAR_DIST * PHYS_SIM_DEFAULT_NEAR_DIST,
@@ -188,10 +195,13 @@ static int is_cosmetic_caller(uintptr_t ret_addr) {
     return 0;
 }
 
-static void support_rb_track_notify(uintptr_t rb_ptr, uintptr_t caller_ret_addr) {
+static void support_rb_track_notify(uintptr_t rb_ptr, uintptr_t caller_ret_addr, uint32_t quality_bits) {
     if (rb_ptr == 0u) return;
     const uint64_t now_us = phys_sim_now_us();
-    const uint32_t cosmetic = (uint32_t)is_cosmetic_caller(caller_ret_addr);
+    float quality_f = 0.0f;
+    memcpy(&quality_f, &quality_bits, sizeof(float));
+    const int is_low_quality = ((quality_bits & 0x7FFFFFFFu) == 0u) || (isfinite(quality_f) && quality_f <= 0.0f);
+    const uint32_t cosmetic = (uint32_t)(is_cosmetic_caller(caller_ret_addr) || is_low_quality);
     const uint32_t flags = cosmetic ? 0u : RB_FLAG_EXEMPT;
     rb_slot_upsert(rb_ptr, now_us, flags);
     ++g_phys_sim.support_events;
@@ -356,10 +366,12 @@ static void inspect_tracked_bodies(
 
         const uint64_t age_us = (now_us >= tr->spawn_us) ? (now_us - tr->spawn_us) : 0ULL;
         if (grace_us > 0ULL && age_us < grace_us) {
-            all_sleeping = 0;
-            if (is_rb_near_camera(rb_ptr)) {
-                any_fresh_near = 1;
-                break;
+            if (!check_sleep || !is_rb_sleeping_safe(rb_ptr)) {
+                all_sleeping = 0;
+                if (is_rb_near_camera(rb_ptr)) {
+                    any_fresh_near = 1;
+                    break;
+                }
             }
             continue;
         }
@@ -385,12 +397,15 @@ static float phys_sim_dispatch(float step_dt) {
     }
 
     const uint64_t now_us = phys_sim_now_us();
+    const int32_t cur_frame = (int32_t)perfopt_bot_late_get_frame();
+    const uint32_t frame_dt_us = perfopt_effective_dt_us();
     const int32_t hz = __atomic_load_n(&g_phys_sim.target_hz, __ATOMIC_RELAXED);
     const int check_sleep = __atomic_load_n(&g_phys_sim.sleep_skip_enabled, __ATOMIC_RELAXED);
 
     if (hz <= 0 && !check_sleep) {
         g_phys_sim.acc_dt = 0.0f;
         g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
         ++g_phys_sim.executed;
         return step_dt;
     }
@@ -398,6 +413,7 @@ static float phys_sim_dispatch(float step_dt) {
     if (has_active_grenades()) {
         g_phys_sim.acc_dt = 0.0f;
         g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
         ++g_phys_sim.grenade_forced;
         ++g_phys_sim.executed;
         return step_dt;
@@ -412,17 +428,60 @@ static float phys_sim_dispatch(float step_dt) {
     if (any_exempt) {
         g_phys_sim.acc_dt = 0.0f;
         g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
         ++g_phys_sim.exempt_forced;
         ++g_phys_sim.executed;
         return step_dt;
     }
 
     if (any_fresh_near) {
-        g_phys_sim.acc_dt = 0.0f;
+        const int32_t fn_hz = __atomic_load_n(&g_phys_sim.fresh_near_hz, __ATOMIC_RELAXED);
+        if (fn_hz <= 0) {
+            g_phys_sim.acc_dt = 0.0f;
+            g_phys_sim.last_sim_us = now_us;
+            g_phys_sim.last_exec_frame = cur_frame;
+            ++g_phys_sim.fresh_near_forced;
+            ++g_phys_sim.executed;
+            return (step_dt > PHYS_SIM_MAX_RAGDOLL_DT) ? PHYS_SIM_MAX_RAGDOLL_DT : step_dt;
+        }
+
+        g_phys_sim.acc_dt += step_dt;
+        if (frame_dt_us >= PHYS_SIM_BACKPRESSURE_DT_US
+            && cur_frame > 0
+            && g_phys_sim.last_exec_frame == (cur_frame - 1))
+        {
+            if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
+                g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
+            }
+            ++g_phys_sim.hz_skipped;
+            return 0.0f;
+        }
+
+        const uint64_t fn_period_us = 1000000ULL / (uint64_t)(uint32_t)fn_hz;
+        if (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
+            && (now_us - g_phys_sim.last_sim_us) < fn_period_us)
+        {
+            if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
+                g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
+            }
+            ++g_phys_sim.hz_skipped;
+            return 0.0f;
+        }
+
+        float sim_dt = g_phys_sim.acc_dt;
+        if (sim_dt > PHYS_SIM_MAX_RAGDOLL_DT) {
+            const float rem = sim_dt - PHYS_SIM_MAX_RAGDOLL_DT;
+            g_phys_sim.acc_dt = (rem > PHYS_SIM_MAX_RAGDOLL_DT) ? PHYS_SIM_MAX_RAGDOLL_DT : rem;
+            sim_dt = PHYS_SIM_MAX_RAGDOLL_DT;
+        } else {
+            g_phys_sim.acc_dt = 0.0f;
+        }
+
         g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
         ++g_phys_sim.fresh_near_forced;
         ++g_phys_sim.executed;
-        return step_dt;
+        return sim_dt;
     }
 
     if (check_sleep && all_sleeping && live_count > 0) {
@@ -435,21 +494,28 @@ static float phys_sim_dispatch(float step_dt) {
     if (hz <= 0) {
         g_phys_sim.acc_dt = 0.0f;
         g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
         ++g_phys_sim.executed;
         return step_dt;
     }
 
     const uint64_t period_us = 1000000ULL / (uint64_t)(uint32_t)hz;
     g_phys_sim.acc_dt += step_dt;
-    if (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
-        && (now_us - g_phys_sim.last_sim_us) < period_us)
+    if ((frame_dt_us >= PHYS_SIM_BACKPRESSURE_DT_US
+            && cur_frame > 0
+            && g_phys_sim.last_exec_frame == (cur_frame - 1))
+        || (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
+            && (now_us - g_phys_sim.last_sim_us) < period_us))
     {
+        if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
+            g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
+        }
         ++g_phys_sim.hz_skipped;
         return 0.0f;
     }
 
     float sim_dt = g_phys_sim.acc_dt;
-    const float max_dt = (step_dt > PHYS_SIM_MAX_STEP_DT) ? step_dt : PHYS_SIM_MAX_STEP_DT;
+    const float max_dt = PHYS_SIM_MAX_RAGDOLL_DT;
     if (sim_dt > max_dt) {
         const float rem = sim_dt - max_dt;
         g_phys_sim.acc_dt = (rem > max_dt) ? max_dt : rem;
@@ -459,6 +525,7 @@ static float phys_sim_dispatch(float step_dt) {
     }
 
     g_phys_sim.last_sim_us = now_us;
+    g_phys_sim.last_exec_frame = cur_frame;
     ++g_phys_sim.executed;
     return sim_dt;
 }
@@ -467,6 +534,7 @@ PERFOPT_API void perfopt_phys_sim_reset_state(void) {
     memset(g_rb_slots, 0, sizeof(g_rb_slots));
     g_phys_sim.acc_dt = 0.0f;
     g_phys_sim.last_sim_us = 0ULL;
+    g_phys_sim.last_exec_frame = -1000;
     g_phys_sim.has_cam = 0;
 }
 
@@ -706,6 +774,7 @@ PERFOPT_API void perfopt_phys_sim_hook_set_enabled(int32_t enabled) {
     if (!en) {
         g_phys_sim.acc_dt = 0.0f;
         g_phys_sim.last_sim_us = 0ULL;
+        g_phys_sim.last_exec_frame = -1000;
     }
     __atomic_store_n(&g_phys_sim.sim_hdr.enabled, en, __ATOMIC_RELEASE);
 }
@@ -718,6 +787,16 @@ PERFOPT_API void perfopt_phys_sim_set_target_hz(int32_t hz) {
 
 PERFOPT_API int32_t perfopt_phys_sim_get_target_hz(void) {
     return __atomic_load_n(&g_phys_sim.target_hz, __ATOMIC_ACQUIRE);
+}
+
+PERFOPT_API void perfopt_phys_sim_set_fresh_near_hz(int32_t hz) {
+    if (hz < 0) hz = 0;
+    if (hz > 240) hz = 240;
+    __atomic_store_n(&g_phys_sim.fresh_near_hz, hz, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API int32_t perfopt_phys_sim_get_fresh_near_hz(void) {
+    return __atomic_load_n(&g_phys_sim.fresh_near_hz, __ATOMIC_ACQUIRE);
 }
 
 PERFOPT_API void perfopt_phys_sim_set_sleep_skip(int32_t enabled) {
@@ -807,8 +886,12 @@ PERFOPT_API float perfopt_phys_sim_test_step(float step_dt) {
     return phys_sim_dispatch(step_dt);
 }
 
+PERFOPT_API void perfopt_phys_sim_test_support_notify_ex(uintptr_t rb_ptr, uintptr_t caller_ret_addr, uint32_t quality_bits) {
+    support_rb_track_notify(rb_ptr, caller_ret_addr, quality_bits);
+}
+
 PERFOPT_API void perfopt_phys_sim_test_support_notify(uintptr_t rb_ptr, uintptr_t caller_ret_addr) {
-    support_rb_track_notify(rb_ptr, caller_ret_addr);
+    support_rb_track_notify(rb_ptr, caller_ret_addr, 0x3F800000u);
 }
 
 PERFOPT_API void perfopt_phys_sim_test_set_grenades(int32_t active) {

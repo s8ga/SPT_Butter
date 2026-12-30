@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
 using EFT;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using SPT_Butter.Core;
 using SPT_Butter.Interop;
+using SPTushonka.Reflection.Patching;
 
 namespace SPT_Butter.Modules;
 
@@ -18,6 +22,9 @@ internal static unsafe class BotsControllerOpt
     private static bool _updateInstalled;
     private static bool _hostilityInstalled;
     private static bool _delinqInstalled;
+    private static BotEnemiesSetInfoPatch _enemiesSetInfoPatch;
+    private static BotEnemiesRemovePatch _enemiesRemovePatch;
+    private static long _sortedInfosExpansions;
     private static int _eventMask;
     private static bool _updateCaveRegistered;
     private static bool _hostilityCaveRegistered;
@@ -216,6 +223,11 @@ internal static unsafe class BotsControllerOpt
             }
         }
 
+        bool enemiesSetOk = PatchHelper.TryEnable(ref _enemiesSetInfoPatch, "bots_controller_opt", out string errSetInfo);
+        bool enemiesRemOk = PatchHelper.TryEnable(ref _enemiesRemovePatch, "bots_controller_opt", out string errRemInfo);
+        if (!enemiesSetOk) errors.Add(errSetInfo);
+        if (!enemiesRemOk) errors.Add(errRemInfo);
+
         _enabled = initialEnabled && (_updateInstalled || _hostilityInstalled);
         ApplyEnableFlags(PerfOptFrameDriver.IsInRaid);
         TryRegisterCodeCavesWithTelemetry();
@@ -381,6 +393,8 @@ internal static unsafe class BotsControllerOpt
             NativeSimd.perfopt_bots_ctrl_update_hook_uninstall();
             _updateInstalled = false;
         }
+        PatchHelper.SafeDisable(ref _enemiesRemovePatch);
+        PatchHelper.SafeDisable(ref _enemiesSetInfoPatch);
         NativeSimd.perfopt_bots_ctrl_set_gameworld(0);
     }
 
@@ -447,8 +461,71 @@ internal static unsafe class BotsControllerOpt
                 hostility_event_mask = evMask,
                 hostility_events_add = evAdd,
                 hostility_events_rem = evRem,
-                hostility_events_neutral = evNeu
+                hostility_events_neutral = evNeu,
+                sorted_infos_expansions = Interlocked.Read(ref _sortedInfosExpansions)
             };
+        }
+    }
+
+    private static void EnsureSortedInfosCapacity(global::BotEnemiesController inst)
+    {
+        if (!_enabled || inst == null) return;
+        int count = inst._countEnemies;
+        if (count < 0) count = 0;
+        int needed = count + 4;
+        var arr = inst.SortedInfos;
+        int oldLen = arr?.Length ?? 0;
+        if (arr == null || oldLen < needed)
+        {
+            int newLen = Math.Max(256, Math.Max(oldLen * 2, needed * 2));
+            var expanded = new Il2CppReferenceArray<global::EnemyInfo>(newLen);
+            for (int i = 0; i < oldLen; i++)
+            {
+                expanded[i] = arr[i];
+            }
+            inst.SortedInfos = expanded;
+            Interlocked.Increment(ref _sortedInfosExpansions);
+        }
+    }
+
+    private sealed class BotEnemiesSetInfoPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod()
+            => typeof(global::BotEnemiesController).GetMethod(
+                nameof(global::BotEnemiesController.SetInfo),
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new[] { typeof(IPlayer), typeof(global::EnemyInfo) },
+                null);
+
+        [PatchPrefix]
+        private static void Prefix(global::BotEnemiesController __instance)
+            => EnsureSortedInfosCapacity(__instance);
+    }
+
+    private sealed class BotEnemiesRemovePatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod()
+            => typeof(global::BotEnemiesController).GetMethod(
+                nameof(global::BotEnemiesController.Remove),
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new[] { typeof(IPlayer) },
+                null);
+
+        [PatchPrefix]
+        private static bool Prefix(global::BotEnemiesController __instance, IPlayer info)
+        {
+            if (!_enabled || __instance == null) return true;
+            if (info == null) return false;
+            try
+            {
+                var dict = __instance._EnemyInfos_k__BackingField;
+                if (dict != null && !dict.ContainsKey(info)) return false;
+                EnsureSortedInfosCapacity(__instance);
+            }
+            catch { }
+            return true;
         }
     }
 }
