@@ -2,7 +2,7 @@
   <img src="StaticAssets/logo.jpg" alt="SPT_Butter Logo" width="220" />
 </p>
 
-<h1 align="center">SPT_Butter (<code>v0.31.0</code>)</h1>
+<h1 align="center">SPT_Butter (<code>v0.31.1</code>)</h1>
 
 High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player Tarkov (SPT 5.0.0 / 5.0.1)** built cleanly from hardware PMC/ETW telemetry forensics, AVX2+FMA3 vectorized spatial classification, and zero-marshaling x64 native hooks (`SPT_Butter.Client.dll` + `SPT_ButterNative.dll`).
 
@@ -24,7 +24,7 @@ High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player
 
 ## Installation
 
-1. Download **`SPT_Butter-v0.31.0-SPT5.0.x.zip`** from the [Releases](../../releases) page.
+1. Download **`SPT_Butter-v0.31.1-SPT5.0.x.zip`** from the [Releases](../../releases) page.
 2. Extract the archive into your **SPT 5.0.x root directory** so files land at:
    - `BepInEx/plugins/SPT_Butter/SPT_Butter.Client.dll`
    - `BepInEx/plugins/SPT_Butter/SPT_ButterNative.dll`
@@ -111,7 +111,7 @@ Prerequisites:
 No local SPT installation or manual DLL copying is required — NuGet resolves all SPT/BepInEx/GameLib references automatically:
 
 ```powershell
-# Compiles Native DLL, runs all C/SIMD unit tests, builds C# plugin via NuGet, and outputs dist/SPT_Butter-v0.31.0-SPT5.0.x.zip
+# Compiles Native DLL, runs all C/SIMD unit tests, builds C# plugin via NuGet, and outputs dist/SPT_Butter-v0.31.1-SPT5.0.x.zip
 .\Package.ps1
 ```
 

@@ -14,20 +14,12 @@ namespace SPT_Butter.Modules;
 
 /// <summary>
 /// Clears empty zero-GPU Render Distort Values CommandBuffer when DrawRenderers emits zero visible
-/// distortion meshes, strips dead collider/trigger layers from main camera & sun directional culling
-/// masks, applies tight spherical cull distances on Shells/RainDrops, and suppresses shadow casting on
-/// intensity==0 local spotlights.
+/// distortion meshes, applies tight spherical cull distances on Shells/RainDrops (without modifying
+/// camera or directional sun culling masks), and suppresses shadow casting on intensity==0 local lights.
 /// </summary>
 internal static class RenderStackPassOpt
 {
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
-
-    // Confirmed 0 active renderers and 0 shadow casters across EFT layers:
-    // 9:DoorLowPolyCollider, 10:PlayerCollisionTest, 13:Triggers, 14:DisablerCullingObject,
-    // 16:HitCollider, 27:PlayerSpiritAura, 29:LevelBorder, 30:TransparentCollider
-    private const int SafeDeadLayerMask =
-        (1 << 9) | (1 << 10) | (1 << 13) | (1 << 14) |
-        (1 << 16) | (1 << 27) | (1 << 29) | (1 << 30);
 
     private const int LayerShells = 20;
     private const int LayerRainDrops = 24;
@@ -57,15 +49,9 @@ internal static class RenderStackPassOpt
 
     private static Camera _trackedCam;
     private static IntPtr _trackedCamPtr;
-    private static int _origCamMask;
     private static bool _origCamSpherical;
     private static float[] _origCamDistances;
     private static bool _camApplied;
-
-    private static Light _trackedSun;
-    private static IntPtr _trackedSunPtr;
-    private static int _origSunMask;
-    private static bool _sunApplied;
 
     private static readonly List<SuppressedLightState> _zeroIntensityLights = new(16);
     private static readonly HashSet<IntPtr> _trackedLightPtrs = new(16);
@@ -251,9 +237,6 @@ internal static class RenderStackPassOpt
         _trackedCamPtr = IntPtr.Zero;
         _origCamDistances = null;
         _camApplied = false;
-        _trackedSun = null;
-        _trackedSunPtr = IntPtr.Zero;
-        _sunApplied = false;
         _zeroIntensityLights.Clear();
         _trackedLightPtrs.Clear();
         _suppressedLightsCount = 0;
@@ -281,7 +264,6 @@ internal static class RenderStackPassOpt
 
                 _trackedCam = cam;
                 _trackedCamPtr = cam.Pointer;
-                _origCamMask = cam.cullingMask;
                 _origCamSpherical = cam.layerCullSpherical;
                 Il2CppStructArray<float> curDists = cam.layerCullDistances;
                 if (curDists != null && curDists.Length == 32)
@@ -294,7 +276,8 @@ internal static class RenderStackPassOpt
                     _origCamDistances = null;
                 }
 
-                cam.cullingMask = _origCamMask & ~SafeDeadLayerMask;
+                // Leave cam.cullingMask and Directional Sun cullingMask untouched: EFT places drawn
+                // barbed-wire/fences on Triggers(13) and window grates/glass on TransparentCollider(30).
                 cam.layerCullSpherical = true;
                 if (_origCamDistances != null)
                 {
@@ -308,54 +291,14 @@ internal static class RenderStackPassOpt
             }
         }
 
-        if (_trackedSun == null || !_trackedSun.enabled || !_trackedSun.gameObject.activeInHierarchy || _trackedSun.type != LightType.Directional)
+        if (forceScanLights)
         {
-            _trackedSun = null;
-            _trackedSunPtr = IntPtr.Zero;
-            _sunApplied = false;
-
             Light[] lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             if (lights != null)
             {
-                for (int i = 0; i < lights.Length; i++)
-                {
-                    Light l = lights[i];
-                    if (l != null && l.enabled && l.gameObject.activeInHierarchy && l.type == LightType.Directional && l.shadows != LightShadows.None)
-                    {
-                        _trackedSun = l;
-                        _trackedSunPtr = l.Pointer;
-                        _origSunMask = l.cullingMask;
-                        l.cullingMask = _origSunMask & ~SafeDeadLayerMask;
-                        _sunApplied = true;
-                        break;
-                    }
-                }
-
-                if (forceScanLights)
-                {
-                    ScanAndTrackZeroIntensityLights(lights);
-                    _localLightsScanned = true;
-                }
+                ScanAndTrackZeroIntensityLights(lights);
             }
-        }
-        else
-        {
-            if (!_sunApplied)
-            {
-                _origSunMask = _trackedSun.cullingMask;
-                _trackedSun.cullingMask = _origSunMask & ~SafeDeadLayerMask;
-                _sunApplied = true;
-            }
-
-            if (forceScanLights)
-            {
-                Light[] lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-                if (lights != null)
-                {
-                    ScanAndTrackZeroIntensityLights(lights);
-                }
-                _localLightsScanned = true;
-            }
+            _localLightsScanned = true;
         }
 
         RefreshZeroIntensityLights();
@@ -420,7 +363,6 @@ internal static class RenderStackPassOpt
         {
             try
             {
-                _trackedCam.cullingMask = _origCamMask;
                 _trackedCam.layerCullSpherical = _origCamSpherical;
                 if (_origCamDistances != null)
                 {
@@ -437,12 +379,6 @@ internal static class RenderStackPassOpt
     private static void RestoreAllHygiene()
     {
         RestoreCamera();
-
-        if (_sunApplied && _trackedSun != null)
-        {
-            try { _trackedSun.cullingMask = _origSunMask; } catch { }
-        }
-        _sunApplied = false;
 
         for (int i = 0; i < _zeroIntensityLights.Count; i++)
         {
@@ -488,7 +424,7 @@ internal static class RenderStackPassOpt
             collimator_culled = Volatile.Read(ref _collimatorCulled),
             zero_intensity_lights_suppressed = _suppressedLightsCount,
             camera_hygiene_applied = _camApplied,
-            sun_mask_cleaned = _sunApplied
+            sun_mask_cleaned = false
         };
     }
 

@@ -65,6 +65,7 @@ Every candidate below failed controlled A/B testing (`< 0.08 ms/f` net gain or n
 | **`BotPathFinderCorePoints` Negative Cache** | Failed paths | Superseded by upstream `BotHearingPathOpt` deduplication; ablation showed `-0.30 ms` faster with fail-cache removed |
 | **`EnemyPartVision` `<=2`-frame Ray Cache** | Vision raycasts | Bots query visibility per bone once every `6–7` frames, resulting in **`0%`** cache hits inside a safe `<=2`-frame window |
 | **Micro-Leaf Unity Loop Prefetch Tweaks** | 70–200B Unity leaf functions | Ablation variance (`±0.3 ms`) exceeded `<0.05 ms` theoretical ceiling; pruned per Amdahl's Law |
+| **`SafeDeadLayerMask` `cullingMask` Stripping** | Camera & directional Sun masks (`v0.8.0` → removed `v0.31.1`) | Looked like a free `-51..-60 SetPass` / `-15 ShadowCasters` win in a single-spot Streets snapshot, but EFT actually renders barbed-wire fences (`Fence_concrete_*_bruno_*`) on `Triggers(13)` and grates/vehicle/building glass on `TransparentCollider(30)` across maps; removed in favor of native `UnityCullLodOpt` |
 
 ---
 
@@ -74,3 +75,4 @@ Every candidate below failed controlled A/B testing (`< 0.08 ms/f` net gain or n
 2. **Respect IL2CPP boundaries**: Never put a C# Harmony Prefix in front of a `>1,000 calls/sec` native method — push hot-path guards into native x64 code or batch once per frame.
 3. **Always bracket live A/B runs**: Single-boot progression tests on live AI suffer from combat state drift; use deterministic replay tracks + bracketed `OFF -> ON -> OFF` phases to verify true net wins.
 4. **Tail frame pacing matters more than peak FPS**: Eliminating 40 ms `SyncTransform` / `NavMesh.CalculatePath` spikes transforms gameplay feel far more than chasing an extra 2% average FPS.
+5. **Treat unexpected `ShadowCasters` drops as red flags, not free wins**: Never strip `Camera`/`Light` `cullingMask` layers based on a single-scene snapshot, and never rely solely on full-frame pixel MAE to verify visual parity — thin wire fences and window glass disappear silently while changing average pixel error by almost zero. Always inspect per-layer active renderers and paired close-up screenshots (`v0.31.1` hotfix lesson).

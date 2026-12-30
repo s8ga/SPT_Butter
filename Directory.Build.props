@@ -4,7 +4,7 @@
     <ModAuthor>s8</ModAuthor>
     <SptModFolderName>SPT_Butter</SptModFolderName>
     <ModGuid>com.s8.butter</ModGuid>
-    <Version>0.31.0</Version>
+    <Version>0.31.1</Version>
     <ModLicense>MIT</ModLicense>
   </PropertyGroup>
 
