@@ -1,4 +1,8 @@
-# SPT_Butter (`v0.31.0`)
+<p align="center">
+  <img src="StaticAssets/logo.jpg" alt="SPT_Butter Logo" width="220" />
+</p>
+
+<h1 align="center">SPT_Butter (<code>v0.31.0</code>)</h1>
 
 High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player Tarkov (SPT 5.0.0 / 5.0.1)** built cleanly from hardware PMC/ETW telemetry forensics, AVX2+FMA3 vectorized spatial classification, and zero-marshaling x64 native hooks (`SPT_Butter.Client.dll` + `SPT_ButterNative.dll`).
 
