@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using AnimationSystem;
 using EFT;
+using EFT.Ballistics;
 using FastAnimatorSystem;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using SPT_Butter.Core;
@@ -52,12 +53,14 @@ internal static unsafe partial class BotAnimCullOpt
     private static readonly Dictionary<IntPtr, BotTrackedState> TrackedBots = new(64);
     private static readonly List<BotTrackedState> ActiveBotList = new(64);
     private static readonly List<IntPtr> StaleKeysScratch = new(64);
+    private static readonly Dictionary<int, bool> GlassColliderCache = new(256);
 
     private static int _lastBotSetCount = -1;
     private static int _lastSyncFrame = -1000;
     private static int _lastScanFrame = -1000;
     private static int _losCursor;
     private static int _wallLosMask;
+    private static int _highPolyLayer = -2;
     private static long _wallLosChecks;
     private static long _wallLosRays;
     private static int _lastWallLosOccluded;
@@ -405,6 +408,7 @@ internal static unsafe partial class BotAnimCullOpt
         RestoreAllTracked();
         TrackedBots.Clear();
         ActiveBotList.Clear();
+        GlassColliderCache.Clear();
         NativeSimd.perfopt_bot_late_clear_bots();
         UnityAnimFilterOpt.ClearBots();
         _lastBotSetCount = -1;
@@ -609,6 +613,45 @@ internal static unsafe partial class BotAnimCullOpt
         catch { return false; }
     }
 
+    private static bool IsGlassHit(Collider col)
+    {
+        if (col == null) return false;
+        int instanceId = col.GetInstanceID();
+        if (GlassColliderCache.TryGetValue(instanceId, out bool cached)) return cached;
+
+        int hp = _highPolyLayer;
+        if (hp == -2)
+        {
+            hp = LayerMask.NameToLayer("HighPolyCollider");
+            _highPolyLayer = hp;
+        }
+
+        bool isGlass = false;
+        if (hp < 0 || col.gameObject.layer == hp)
+        {
+            BallisticCollider bc = col.GetComponent<BallisticCollider>();
+            if (bc != null)
+            {
+                MaterialType mt = bc.TypeOfMaterial;
+                isGlass = mt == MaterialType.Glass
+                    || mt == MaterialType.GlassShattered
+                    || mt == MaterialType.GlassVisor
+                    || mt == MaterialType.Grate;
+            }
+            else
+            {
+                string colName = col.name;
+                isGlass = colName != null && colName.IndexOf("glass", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
+
+        if (GlassColliderCache.Count < 4096)
+        {
+            GlassColliderCache[instanceId] = isGlass;
+        }
+        return isGlass;
+    }
+
     private static bool TestLosSegment(Vector3 camOrigin, Vector3 pt, int mask)
     {
         Vector3 dir = pt - camOrigin;
@@ -618,9 +661,26 @@ internal static unsafe partial class BotAnimCullOpt
         if (len <= 0.45f) return true;
         Vector3 inv = dir / len;
         Vector3 start = camOrigin + inv * 0.15f;
-        Vector3 end = pt - inv * 0.28f;
-        Interlocked.Increment(ref _wallLosRays);
-        return !Physics.Linecast(start, end, mask, QueryTriggerInteraction.Ignore);
+        float remaining = len - 0.43f;
+        if (remaining <= 0.02f) return true;
+
+        for (int step = 0; step < 3; step++)
+        {
+            Interlocked.Increment(ref _wallLosRays);
+            if (!Physics.Raycast(start, inv, out RaycastHit hit, remaining, mask, QueryTriggerInteraction.Ignore))
+            {
+                return true;
+            }
+            if (step >= 2 || !IsGlassHit(hit.collider))
+            {
+                return false;
+            }
+            float advance = hit.distance + 0.08f;
+            if (advance >= remaining) return true;
+            start = hit.point + inv * 0.08f;
+            remaining -= advance;
+        }
+        return false;
     }
 
     private static bool HasClearStaticLosFrom(Vector3 camOrigin, Vector3 footPos, int mask)
@@ -649,13 +709,7 @@ internal static unsafe partial class BotAnimCullOpt
         int mask = GetWallLosMask();
         int total = ActiveBotList.Count;
         if (mask == 0 || total == 0) return;
-
-        Vector3 opticPos = camPos;
-        if (hasOptic && opticCam != null)
-        {
-            try { opticPos = opticCam.transform.position; }
-            catch { hasOptic = false; }
-        }
+        _ = opticCam;
 
         int cursor = _losCursor;
         if ((uint)cursor >= (uint)total) cursor = 0;
@@ -678,7 +732,13 @@ internal static unsafe partial class BotAnimCullOpt
 
             bool inMain = IsSphereInPlanes(pos.x, cy, pos.z, SafetyRadiusMeters, _planeNx, _planeNy, _planeNz, _planeDist);
             bool inOptic = hasOptic && IsSphereInPlanes(pos.x, cy, pos.z, SafetyRadiusMeters, _opticNx, _opticNy, _opticNz, _opticDist);
-            if (!inMain && !inOptic) continue;
+            if (inOptic)
+            {
+                st.WallOccluded = false;
+                st.OccludedScanStreak = 0;
+                continue;
+            }
+            if (!inMain) continue;
 
             if (!IsAnyCachedRendererVisible(st.BodyRenderers)) continue;
 
@@ -686,8 +746,7 @@ internal static unsafe partial class BotAnimCullOpt
             st.LastLosFrame = frame;
             Interlocked.Increment(ref _wallLosChecks);
 
-            bool clear = (inMain && HasClearStaticLosFrom(camPos, pos, mask))
-                || (inOptic && HasClearStaticLosFrom(opticPos, pos, mask));
+            bool clear = HasClearStaticLosFrom(camPos, pos, mask);
 
             if (clear)
             {
@@ -928,12 +987,12 @@ internal static unsafe partial class BotAnimCullOpt
                 {
                     st.LastVisible = false;
                     if (st.OccludedScanStreak < 1000) st.OccludedScanStreak++;
-                    if (_enableOcclusionCull && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans))
+                    if (_enableOcclusionCull && !inOptic && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans))
                     {
                         flag |= NativeSimd.FlagOccludedConfirmed;
                     }
                 }
-                else if (!_enableOcclusionCull || distSq <= WallLosBypassDistSq)
+                else if (!_enableOcclusionCull || inOptic || distSq <= WallLosBypassDistSq)
                 {
                     st.WallOccluded = false;
                     st.OccludedScanStreak = 0;
@@ -1115,6 +1174,7 @@ internal static unsafe partial class BotAnimCullOpt
                     byte effectiveTier = tier;
                     if (!shootingWarm
                         && effectiveTier == NativeSimd.TierFull
+                        && !inOptic
                         && !st.LastVisible
                         && (_flags[i] & NativeSimd.FlagOccludedConfirmed) != 0
                         && st.LastDistSq > 64.0f)

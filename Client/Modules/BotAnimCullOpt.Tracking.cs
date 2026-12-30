@@ -113,6 +113,7 @@ internal static unsafe partial class BotAnimCullOpt
 
     private static void RestoreAllTracked()
     {
+        GlassColliderCache.Clear();
         foreach (var kv in TrackedBots)
         {
             RestoreState(kv.Key, kv.Value);
