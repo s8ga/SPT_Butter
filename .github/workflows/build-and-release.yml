@@ -25,19 +25,19 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Setup MinGW-w64 LLVM Clang + lld (MSYS2 MINGW64)
+      - name: Setup MinGW-w64 LLVM Clang + lld (MSYS2 UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
+          path-type: minimal
           update: false
           install: >-
-            mingw-w64-x86_64-clang
-            mingw-w64-x86_64-lld
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
 
       - name: Build Native DLL, Run Unit Tests & Package Zip
         shell: pwsh
         run: |
-          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
           .\Package.ps1
 
       - name: Verify Release Archive Contents

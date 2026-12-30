@@ -36,11 +36,18 @@ function Write-Step([string] $Msg) {
 # Resolve Clang (prefer MinGW-w64 GNU target Clang)
 function Resolve-ClangPath {
     $candidates = @()
-    $cmd = Get-Command 'clang' -ErrorAction SilentlyContinue
-    if ($cmd) { $candidates += $cmd.Source }
+    $cmds = Get-Command 'clang' -All -ErrorAction SilentlyContinue
+    if ($cmds) { $candidates += ($cmds | ForEach-Object { $_.Source }) }
+    foreach ($prefix in @($env:MINGW_PREFIX, $env:MSYSTEM_PREFIX)) {
+        if ($prefix) { $candidates += (Join-Path $prefix 'bin\clang.exe') }
+    }
     $candidates += @(
+        'C:\msys64\ucrt64\bin\clang.exe',
         'C:\msys64\mingw64\bin\clang.exe',
         'C:\msys64\clang64\bin\clang.exe',
+        'D:\a\_temp\msys64\ucrt64\bin\clang.exe',
+        'D:\a\_temp\msys64\mingw64\bin\clang.exe',
+        'D:\a\_temp\msys64\clang64\bin\clang.exe',
         (Join-Path $env:USERPROFILE 'scoop\apps\mingw-winlibs-llvm-msvcrt\current\bin\clang.exe')
     )
     foreach ($c in ($candidates | Select-Object -Unique)) {
