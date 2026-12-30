@@ -1,0 +1,1033 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using EFT;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using SPT_Butter.Core;
+using SPT_Butter.Interop;
+using UnityEngine;
+using UnityEngine.Playables;
+
+namespace SPT_Butter.Modules;
+
+/// <summary>
+/// Iteration 1–7 (Pillar 4): Three-tier AI bot animator/IK/magazine culling and occlusion classifier
+/// backed by 32-byte aligned unmanaged SoA buffers and explicit AVX2+FMA3 SIMD (`perfopt_classify_bots_avx2`).
+///
+/// Classification tiers:
+/// - `TierFull (0)`: Visible renderers, within 12m, or unoccluded inside camera frustum -> full mask.
+/// - `TierOffFrustumMid (1)`: Off-frustum/occluded within 28m or in combat -> strips FBBIK/IK/Procedural.
+/// - `TierOffFrustumFar (2)`: Off-frustum/occluded &gt;28m &amp; non-combat -> strips Arms + IK/Procedural.
+///
+/// Safety &amp; compatibility invariants:
+/// - Visible bots wake up with 0-frame delay whenever any `SkinnedMeshRenderer.isVisible` turns true.
+/// - Occluded demotion requires <see cref="OcclusionConfirmScans"/> consecutive invisible scans (hysteresis).
+/// - Never alters `StandartBotBrain`, `BotOwner`, or `Player` logic (100% compatible with `custom AI brain layers`).
+/// </summary>
+internal static unsafe partial class BotAnimCullOpt
+{
+    public static IPerfOptModule Module { get; } = new ModuleAdapter();
+
+    private const byte BotLateFlagOccluded = 1 << 0;
+    private const byte BotLateFlagCombat = 1 << 1;
+    private const byte BotLateFlagDistGt8m = 1 << 2;
+    private const byte BotLateFlagAi = 1 << 3;
+    private const byte BotLateFlagDistGe15m = 1 << 4;
+    private const byte BotLateFlagDistGe30m = 1 << 5;
+    private const byte BotLateFlagInOptic = 1 << 6;
+    private const byte BotLateFlagSubpixelFarVis = 1 << 7;
+
+    private const int Capacity = 256;
+    private const float NearDistSq = 12f * 12f;
+    private const float FarDistSq = 28f * 28f;
+    private const float SafetyRadiusMeters = 2.2f;
+    private const int ScanFrameStride = 4;
+    private const float CosThreeDeg = 0.9986295f;
+
+    private static readonly Dictionary<IntPtr, BotTrackedState> TrackedBots = new(64);
+    private static readonly List<BotTrackedState> ActiveBotList = new(64);
+    private static readonly List<IntPtr> StaleKeysScratch = new(64);
+
+    private static int _lastBotSetCount = -1;
+    private static int _lastSyncFrame = -1000;
+    private static int _lastScanFrame = -1000;
+    private static Vector3 _lastCamForward;
+    private static Vector3 _lastOpticForward;
+    private static bool _lastHadOptic;
+    private static bool _forceRescan = true;
+
+    private static BotTrackedState[] _scratchStates;
+
+    // 32-byte aligned unmanaged SoA buffers (zero GC allocation per frame)
+    private static bool _buffersAllocated;
+    private static int _cachedPtrOff = Il2CppLookup.FallbackCachedPtrOffset;
+    private static int _offBotIsDead = -1;
+    private static int _offBotMemory = -1;
+    private static int _offMemGoalEnemy = -1;
+    private static int _offPlayerIsDead = -1;
+    private static bool _nativeStateOffsetsValid;
+    private static int _offPlayerMc = -1;
+    private static int _offMcPrevPos = -1;
+    private static bool _nativePosOffsetsValid;
+    private static MagReturnToPoolPatch _magReturnPatch;
+
+    private static float* _px;
+    private static float* _py;
+    private static float* _pz;
+    private static float* _radius;
+    private static byte* _flags;
+    private static byte* _outTier;
+    private static byte* _outVisMask;
+    private static float* _planeNx;
+    private static float* _planeNy;
+    private static float* _planeNz;
+    private static float* _planeDist;
+    private static float* _opticNx;
+    private static float* _opticNy;
+    private static float* _opticNz;
+    private static float* _opticDist;
+    private static nuint* _syncPlayers;
+    private static byte* _syncFlags;
+    private static nuint* _animBodyPtrs;
+    private static nuint* _animArmsPtrs;
+    private static nuint* _animBodyGraphPtrs;
+    private static nuint* _animPhaseKeys;
+    private static byte* _animTiers;
+    private static byte* _animBuckets;
+
+    private static volatile bool _enabled = true;
+    private static volatile bool _farCullCompletely;
+    private static volatile bool _enableOcclusionCull = true;
+    private static volatile bool _cullMagVisuals = true;
+    private static volatile bool _animStrideEnabled;
+    private static int _occlusionConfirmScans = 3;
+    private static int _visibleExemptionMode = 1; // 1 = AngularAdaptive, 0 = Strict100Pct
+    private static float _unscopedIkMinPixels = 1.0f;
+    private static string _activePresetName = "Fidelity";
+    private static volatile int _visibleAiTargetHz = 0;
+    private static volatile float _visibleAiFullRateMeters = 18.0f;
+
+    private static int _lastTier0;
+    private static int _lastTier1;
+    private static int _lastTier2;
+    private static int _lastOccludedDemoted;
+    private static int _lastMagDisabled;
+    private static int _lastInOpticBots;
+    private static int _lastSubpixelFarVisBots;
+    private static int _lastVisCappedBots;
+    private static float _lastUnscopedIkCutoffM = 18.0f;
+    private static long _scanCount;
+    private static long _skippedScanFrames;
+    private static long _playableEvalCount;
+
+    public static bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            if (_enabled == value) return;
+            _enabled = value;
+            if (value)
+            {
+                _forceRescan = true;
+            }
+            else
+            {
+                RestoreAllTracked();
+            }
+        }
+    }
+
+    public static bool FarCullCompletely
+    {
+        get => _farCullCompletely;
+        set
+        {
+            if (_farCullCompletely == value) return;
+            _farCullCompletely = value;
+            _forceRescan = true;
+            // Force re-application of Tier 2 cullingMode cleanly
+            foreach (var kv in TrackedBots)
+            {
+                if (kv.Value.CurrentTier == NativeSimd.TierOffFrustumFar)
+                {
+                    kv.Value.CurrentTier = byte.MaxValue;
+                }
+            }
+        }
+    }
+
+    public static bool EnableOcclusionCull
+    {
+        get => _enableOcclusionCull;
+        set
+        {
+            if (_enableOcclusionCull == value) return;
+            _enableOcclusionCull = value;
+            _forceRescan = true;
+        }
+    }
+
+    public static int OcclusionConfirmScans
+    {
+        get => _occlusionConfirmScans;
+        set
+        {
+            int clamped = Math.Clamp(value, 1, 12);
+            if (_occlusionConfirmScans == clamped) return;
+            _occlusionConfirmScans = clamped;
+            _forceRescan = true;
+        }
+    }
+
+    public static bool CullMagVisuals
+    {
+        get => _cullMagVisuals;
+        set
+        {
+            if (_cullMagVisuals == value) return;
+            _cullMagVisuals = value;
+            _forceRescan = true;
+            if (!value)
+            {
+                for (int i = 0; i < ActiveBotList.Count; i++)
+                {
+                    RestoreMagVisuals(ActiveBotList[i]);
+                }
+                _lastMagDisabled = 0;
+            }
+        }
+    }
+
+    public static bool AnimStrideEnabled
+    {
+        get => _animStrideEnabled;
+        set
+        {
+            if (_animStrideEnabled == value) return;
+            _animStrideEnabled = value;
+            if (!value)
+            {
+                RestoreAllPlayableGraphs();
+            }
+        }
+    }
+
+    public static int VisibleExemptionMode
+    {
+        get => _visibleExemptionMode;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 1);
+            if (_visibleExemptionMode == clamped) return;
+            _visibleExemptionMode = clamped;
+            _forceRescan = true;
+        }
+    }
+
+    public static float UnscopedIkMinPixels
+    {
+        get => _unscopedIkMinPixels;
+        set
+        {
+            float clamped = Math.Clamp(value, 0.25f, 4.0f);
+            if (Math.Abs(_unscopedIkMinPixels - clamped) < 1e-4f) return;
+            _unscopedIkMinPixels = clamped;
+            _forceRescan = true;
+        }
+    }
+
+    public static int LastInOpticBots => _lastInOpticBots;
+    public static int LastSubpixelFarVisBots => _lastSubpixelFarVisBots;
+    public static int LastVisCappedBots => _lastVisCappedBots;
+    public static float LastUnscopedIkCutoffMeters => _lastUnscopedIkCutoffM;
+
+    public static string ActivePresetName
+    {
+        get => _activePresetName;
+        set => ApplyPreset(value, _visibleAiTargetHz, _visibleAiFullRateMeters);
+    }
+
+    public static int VisibleAiTargetHz
+    {
+        get => _visibleAiTargetHz;
+        set
+        {
+            int clamped = value <= 0 ? 0 : Math.Clamp(value, 30, 240);
+            if (_visibleAiTargetHz == clamped) return;
+            _visibleAiTargetHz = clamped;
+            ApplyVisibleCapPeriod();
+            _forceRescan = true;
+        }
+    }
+
+    public static float VisibleAiFullRateMeters
+    {
+        get => _visibleAiFullRateMeters;
+        set
+        {
+            float clamped = Math.Clamp(value, 0.0f, 30.0f);
+            if (MathF.Abs(_visibleAiFullRateMeters - clamped) < 1e-4f) return;
+            _visibleAiFullRateMeters = clamped;
+            _forceRescan = true;
+        }
+    }
+
+    public static void ApplyPreset(string presetName, int customHz = 0, float customFullRateMeters = 18.0f)
+    {
+        if (string.Equals(presetName, "Fidelity", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(presetName))
+        {
+            _activePresetName = "Fidelity";
+            _visibleAiTargetHz = 0;
+            _visibleAiFullRateMeters = Math.Clamp(customFullRateMeters, 0.0f, 30.0f);
+        }
+        else if (string.Equals(presetName, "Balanced60Hz", StringComparison.OrdinalIgnoreCase))
+        {
+            _activePresetName = "Balanced60Hz";
+            _visibleAiTargetHz = 60;
+            _visibleAiFullRateMeters = 18.0f;
+            _visibleExemptionMode = 1;
+        }
+        else
+        {
+            _activePresetName = "Custom";
+            _visibleAiTargetHz = customHz <= 0 ? 0 : Math.Clamp(customHz, 30, 240);
+            _visibleAiFullRateMeters = Math.Clamp(customFullRateMeters, 0.0f, 30.0f);
+        }
+        ApplyVisibleCapPeriod();
+        _forceRescan = true;
+    }
+
+    private static void ApplyVisibleCapPeriod()
+    {
+        int hz = _visibleAiTargetHz;
+        uint periodUs = hz > 0 ? (uint)Math.Clamp((int)MathF.Round(1_000_000f / hz), 4166, 50000) : 0u;
+        NativeSimd.perfopt_bot_late_set_visible_period_us(periodUs);
+        UnityAnimFilterOpt.Instance.VisiblePeriodUs = periodUs;
+    }
+
+    public static int TrackedBotCount => TrackedBots.Count;
+    public static int LastTier0 => _lastTier0;
+    public static int LastTier1 => _lastTier1;
+    public static int LastTier2 => _lastTier2;
+    public static int LastOccludedDemoted => _lastOccludedDemoted;
+    public static int LastMagVisualsDisabled => _lastMagDisabled;
+    public static long ScanCount => Volatile.Read(ref _scanCount);
+    public static long SkippedScanFrames => Volatile.Read(ref _skippedScanFrames);
+    public static long PlayableEvalCount => Volatile.Read(ref _playableEvalCount);
+
+    internal static bool IsPlayerVisible(IntPtr playerPtr)
+        => playerPtr != IntPtr.Zero && TrackedBots.TryGetValue(playerPtr, out var st) && st.LastVisible;
+
+    internal static bool TryGetCachedCullInfo(IntPtr playerPtr, out bool isVisible, out float distSq)
+    {
+        if (playerPtr != IntPtr.Zero && TrackedBots.TryGetValue(playerPtr, out var st))
+        {
+            isVisible = st.LastVisible;
+            distSq = st.LastDistSq;
+            return true;
+        }
+        isVisible = false;
+        distSq = 0f;
+        return false;
+    }
+
+    public static void Initialize(
+        bool initialEnabled,
+        bool farCullCompletely,
+        bool enableOcclusionCull = true,
+        int occlusionConfirmScans = 3,
+        string visibleExemptionMode = "AngularAdaptive",
+        float unscopedIkMinPixels = 1.0f,
+        string presetName = "Balanced60Hz",
+        int visibleAiTargetHz = 60,
+        float visibleAiFullRateMeters = 8.0f)
+    {
+        EnsureBuffersAllocated();
+        _cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
+        var offsetErrors = new List<string>();
+        _nativeStateOffsetsValid =
+            Il2CppLookup.TryGetFieldOffset<BotOwner>("_IsDead_k__BackingField", out _offBotIsDead, offsetErrors)
+            & Il2CppLookup.TryGetFieldOffset<BotOwner>("_Memory_k__BackingField", out _offBotMemory, offsetErrors)
+            & Il2CppLookup.TryGetFieldOffset<EFT.BotMemory>("_goalEnemy", out _offMemGoalEnemy, offsetErrors)
+            & Il2CppLookup.TryGetFieldOffset<Player>("_isDeadAlready", out _offPlayerIsDead, offsetErrors);
+
+        bool mcOffOk = BotLateTickNativeOpt.TryResolvePlayerMovementContextOffset(out _offPlayerMc, offsetErrors);
+        bool prevPosOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("PreviousPosition", out _offMcPrevPos, offsetErrors);
+        _nativePosOffsetsValid = mcOffOk && prevPosOk && _offPlayerMc > 0 && _offMcPrevPos > 0;
+
+        PatchHelper.TryEnable(ref _magReturnPatch, "bot_cull", out _);
+
+        _enabled = initialEnabled;
+        _farCullCompletely = farCullCompletely;
+        _enableOcclusionCull = enableOcclusionCull;
+        _occlusionConfirmScans = Math.Clamp(occlusionConfirmScans, 1, 12);
+        _visibleExemptionMode = string.Equals(visibleExemptionMode, "Strict100Pct", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        _unscopedIkMinPixels = Math.Clamp(unscopedIkMinPixels, 0.25f, 4.0f);
+        ApplyPreset(presetName, visibleAiTargetHz, visibleAiFullRateMeters);
+        _forceRescan = true;
+    }
+
+    public static void OnRaidExit()
+    {
+        RestoreAllTracked();
+        TrackedBots.Clear();
+        ActiveBotList.Clear();
+        NativeSimd.perfopt_bot_late_clear_bots();
+        UnityAnimFilterOpt.ClearBots();
+        _lastBotSetCount = -1;
+        _lastSyncFrame = -1000;
+        _lastScanFrame = -1000;
+        _lastHadOptic = false;
+        _forceRescan = true;
+        _lastTier0 = 0;
+        _lastTier1 = 0;
+        _lastTier2 = 0;
+        _lastOccludedDemoted = 0;
+        _lastMagDisabled = 0;
+        _lastInOpticBots = 0;
+        _lastSubpixelFarVisBots = 0;
+        _lastVisCappedBots = 0;
+    }
+
+    public static void Shutdown()
+    {
+        _enabled = false;
+        OnRaidExit();
+        PatchHelper.SafeDisable(ref _magReturnPatch);
+        FreeBuffers();
+    }
+
+    private static void EnsureBuffersAllocated()
+    {
+        if (_buffersAllocated) return;
+        _buffersAllocated = true;
+        _scratchStates = new BotTrackedState[Capacity];
+
+        _px = (float*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(float)), 32);
+        _py = (float*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(float)), 32);
+        _pz = (float*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(float)), 32);
+        _radius = (float*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(float)), 32);
+        _flags = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+        _outTier = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+        _outVisMask = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+
+        _planeNx = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _planeNy = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _planeNz = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _planeDist = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _opticNx = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _opticNy = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _opticNz = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+        _opticDist = (float*)NativeMemory.AlignedAlloc((nuint)(8 * sizeof(float)), 32);
+
+        _syncPlayers = (nuint*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(nuint)), 32);
+        _syncFlags = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+        _animBodyPtrs = (nuint*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(nuint)), 32);
+        _animArmsPtrs = (nuint*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(nuint)), 32);
+        _animBodyGraphPtrs = (nuint*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(nuint)), 32);
+        _animPhaseKeys = (nuint*)NativeMemory.AlignedAlloc((nuint)(Capacity * sizeof(nuint)), 32);
+        _animTiers = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+        _animBuckets = (byte*)NativeMemory.AlignedAlloc((nuint)Capacity, 32);
+    }
+
+    private static void FreeBuffers()
+    {
+        if (!_buffersAllocated) return;
+        _buffersAllocated = false;
+        NativeMemory.AlignedFree(_px); _px = null;
+        NativeMemory.AlignedFree(_py); _py = null;
+        NativeMemory.AlignedFree(_pz); _pz = null;
+        NativeMemory.AlignedFree(_radius); _radius = null;
+        NativeMemory.AlignedFree(_flags); _flags = null;
+        NativeMemory.AlignedFree(_outTier); _outTier = null;
+        NativeMemory.AlignedFree(_outVisMask); _outVisMask = null;
+        NativeMemory.AlignedFree(_planeNx); _planeNx = null;
+        NativeMemory.AlignedFree(_planeNy); _planeNy = null;
+        NativeMemory.AlignedFree(_planeNz); _planeNz = null;
+        NativeMemory.AlignedFree(_planeDist); _planeDist = null;
+        NativeMemory.AlignedFree(_opticNx); _opticNx = null;
+        NativeMemory.AlignedFree(_opticNy); _opticNy = null;
+        NativeMemory.AlignedFree(_opticNz); _opticNz = null;
+        NativeMemory.AlignedFree(_opticDist); _opticDist = null;
+        NativeMemory.AlignedFree(_syncPlayers); _syncPlayers = null;
+        NativeMemory.AlignedFree(_syncFlags); _syncFlags = null;
+        NativeMemory.AlignedFree(_animBodyPtrs); _animBodyPtrs = null;
+        NativeMemory.AlignedFree(_animArmsPtrs); _animArmsPtrs = null;
+        NativeMemory.AlignedFree(_animBodyGraphPtrs); _animBodyGraphPtrs = null;
+        NativeMemory.AlignedFree(_animPhaseKeys); _animPhaseKeys = null;
+        NativeMemory.AlignedFree(_animTiers); _animTiers = null;
+        NativeMemory.AlignedFree(_animBuckets); _animBuckets = null;
+        _scratchStates = null;
+    }
+
+    private static void NormalizeFrustumPlane(float a, float b, float c, float d, float* nx, float* ny, float* nz, float* dist, int idx)
+    {
+        float lenSq = a * a + b * b + c * c;
+        if (lenSq > 1e-12f)
+        {
+            float inv = 1f / MathF.Sqrt(lenSq);
+            nx[idx] = a * inv;
+            ny[idx] = b * inv;
+            nz[idx] = c * inv;
+            dist[idx] = d * inv;
+        }
+        else
+        {
+            nx[idx] = 0f;
+            ny[idx] = 1f;
+            nz[idx] = 0f;
+            dist[idx] = 1e6f;
+        }
+    }
+
+    private static void ExtractFrustumPlanes(Camera cam, float* nx, float* ny, float* nz, float* dist)
+    {
+        Matrix4x4 m = cam.cullingMatrix;
+        NormalizeFrustumPlane(m.m30 + m.m00, m.m31 + m.m01, m.m32 + m.m02, m.m33 + m.m03, nx, ny, nz, dist, 0);
+        NormalizeFrustumPlane(m.m30 - m.m00, m.m31 - m.m01, m.m32 - m.m02, m.m33 - m.m03, nx, ny, nz, dist, 1);
+        NormalizeFrustumPlane(m.m30 + m.m10, m.m31 + m.m11, m.m32 + m.m12, m.m33 + m.m13, nx, ny, nz, dist, 2);
+        NormalizeFrustumPlane(m.m30 - m.m10, m.m31 - m.m11, m.m32 - m.m12, m.m33 - m.m13, nx, ny, nz, dist, 3);
+        NormalizeFrustumPlane(m.m30 + m.m20, m.m31 + m.m21, m.m32 + m.m22, m.m33 + m.m23, nx, ny, nz, dist, 4);
+        NormalizeFrustumPlane(m.m30 - m.m20, m.m31 - m.m21, m.m32 - m.m22, m.m33 - m.m23, nx, ny, nz, dist, 5);
+    }
+
+    internal static void OnRaidUpdate(int frame)
+    {
+        if (PerfOptFrameDriver.IsHeadless)
+        {
+            if (TrackedBots.Count > 0) OnRaidExit();
+            return;
+        }
+
+        // Even when animator culling is disabled, keep feeding the native AI late-tick / anim-filter tables
+        // whenever BotLateTickNativeOpt, tier-aware GroundCollisionRaycast, or UnityAnimFilterOpt need per-bot flags.
+        bool syncAnimFilter = UnityAnimFilterOpt.IsActiveForSync;
+        bool syncOnly = !_enabled && (BotLateTickNativeOpt.NeedsBotSync || syncAnimFilter);
+        if ((!_enabled && !syncOnly) || !_buffersAllocated)
+        {
+            return;
+        }
+
+        BotsController botsController = GetBotsController();
+        var botSet = botsController?.Bots?._internalStorage;
+        if (botSet == null || botSet.Count == 0)
+        {
+            _lastTier0 = 0;
+            _lastTier1 = 0;
+            _lastTier2 = 0;
+            return;
+        }
+
+        if (!PerfOptFrameDriver.HasCamera || PerfOptFrameDriver.MainCamera == null)
+        {
+            return;
+        }
+        Camera cam = PerfOptFrameDriver.MainCamera;
+
+        int botSetCount = botSet.Count;
+        if (botSetCount != _lastBotSetCount || (frame - _lastSyncFrame) >= 30)
+        {
+            if (botSetCount != _lastBotSetCount)
+            {
+                _forceRescan = true;
+            }
+            SyncBotsFromSet(botSet, frame);
+            _lastBotSetCount = botSetCount;
+            _lastSyncFrame = frame;
+        }
+
+        if (ActiveBotList.Count == 0)
+        {
+            _lastTier0 = 0;
+            _lastTier1 = 0;
+            _lastTier2 = 0;
+            _lastMagDisabled = 0;
+            return;
+        }
+
+        Vector3 camFwd = PerfOptFrameDriver.CameraForward;
+        bool hasOptic = PerfOptFrameDriver.HasOpticCamera && PerfOptFrameDriver.OpticCamera != null;
+        Vector3 opticFwd = hasOptic ? PerfOptFrameDriver.OpticCameraForward : default;
+        bool shouldScan = _forceRescan
+            || (frame - _lastScanFrame) >= ScanFrameStride
+            || Vector3.Dot(camFwd, _lastCamForward) < CosThreeDeg
+            || hasOptic != _lastHadOptic
+            || (hasOptic && Vector3.Dot(opticFwd, _lastOpticForward) < CosThreeDeg);
+
+        if (!shouldScan)
+        {
+            _skippedScanFrames++;
+            if (_enabled && _animStrideEnabled)
+            {
+                TickPlayableAnimatorCadence(frame);
+            }
+            return;
+        }
+
+        _lastScanFrame = frame;
+        _lastCamForward = camFwd;
+        _lastHadOptic = hasOptic;
+        _lastOpticForward = opticFwd;
+        _forceRescan = false;
+        _scanCount++;
+
+        ExtractFrustumPlanes(cam, _planeNx, _planeNy, _planeNz, _planeDist);
+        if (hasOptic)
+        {
+            ExtractFrustumPlanes(PerfOptFrameDriver.OpticCamera, _opticNx, _opticNy, _opticNz, _opticDist);
+        }
+
+        Vector3 camPos = PerfOptFrameDriver.CameraPosition;
+        int count = 0;
+
+        for (int i = 0; i < ActiveBotList.Count && count < Capacity; i++)
+        {
+            BotTrackedState st = ActiveBotList[i];
+            BotOwner bot = st.Bot;
+            Player player = st.Player;
+            IntPtr botPtr = st.BotPtr;
+            IntPtr playerPtr = st.PlayerPtr;
+            if (bot == null || player == null || botPtr == IntPtr.Zero || playerPtr == IntPtr.Zero) continue;
+
+            if (_nativeStateOffsetsValid)
+            {
+                if (*(IntPtr*)((byte*)playerPtr + _cachedPtrOff) == IntPtr.Zero) continue;
+                if (*(byte*)((byte*)botPtr + _offBotIsDead) != 0) continue;
+                if (*(byte*)((byte*)playerPtr + _offPlayerIsDead) != 0) continue;
+            }
+            else
+            {
+                try
+                {
+                    if (bot.IsDead) continue;
+                    var health = player.HealthController;
+                    if (health == null || !health.IsAlive) continue;
+                }
+                catch { continue; }
+            }
+
+            if ((st.BodyRenderers == null || st.BodyRenderers.Length == 0) && frame >= st.NextRendererRefreshFrame)
+            {
+                st.BodyRenderers = CollectBodyRenderers(player);
+                st.NextRendererRefreshFrame = frame + 120;
+            }
+
+            if (frame >= st.NextMagRefreshFrame)
+            {
+                st.MagVisuals = CollectMagVisuals(player);
+                // Stagger magazine refreshes across bots using pointer entropy so 32 bots don't scan children on one frame.
+                st.NextMagRefreshFrame = frame + 180 + (int)(((ulong)playerPtr >> 4) & 63UL);
+            }
+
+            Vector3 pos = default;
+            bool gotNativePos = false;
+            if (_nativePosOffsetsValid)
+            {
+                IntPtr mcPtr = *(IntPtr*)((byte*)playerPtr + _offPlayerMc);
+                if (mcPtr != IntPtr.Zero)
+                {
+                    pos = *(Vector3*)((byte*)mcPtr + _offMcPrevPos);
+                    gotNativePos = true;
+                }
+            }
+            if (!gotNativePos)
+            {
+                try { pos = st.PlayerTransform != null ? st.PlayerTransform.position : player.Position; }
+                catch { continue; }
+            }
+
+            byte flag = 0;
+            if (_nativeStateOffsetsValid)
+            {
+                IntPtr memPtr = *(IntPtr*)((byte*)botPtr + _offBotMemory);
+                if (memPtr != IntPtr.Zero && *(IntPtr*)((byte*)memPtr + _offMemGoalEnemy) != IntPtr.Zero)
+                {
+                    flag |= NativeSimd.FlagInCombat;
+                }
+            }
+            else
+            {
+                try
+                {
+                    if (bot.Memory != null && bot.Memory.HaveEnemy)
+                        flag |= NativeSimd.FlagInCombat;
+                }
+                catch { }
+            }
+
+            bool anyVis = IsAnyCachedRendererVisible(st.BodyRenderers);
+            st.LastVisible = anyVis;
+            if (anyVis)
+            {
+                st.OccludedScanStreak = 0;
+                flag |= NativeSimd.FlagRendererVisible;
+            }
+            else if (st.BodyRenderers != null && st.BodyRenderers.Length > 0)
+            {
+                if (st.OccludedScanStreak < 1000) st.OccludedScanStreak++;
+                if (_enableOcclusionCull && st.OccludedScanStreak >= _occlusionConfirmScans)
+                {
+                    flag |= NativeSimd.FlagOccludedConfirmed;
+                }
+            }
+
+            _px[count] = pos.x;
+            _py[count] = pos.y + 0.95f;
+            _pz[count] = pos.z;
+            float dx = pos.x - camPos.x;
+            float dy = (pos.y + 0.95f) - camPos.y;
+            float dz = pos.z - camPos.z;
+            st.LastDistSq = dx * dx + dy * dy + dz * dz;
+            _radius[count] = SafetyRadiusMeters;
+            _flags[count] = flag;
+            _scratchStates[count] = st;
+            count++;
+        }
+
+        if (count == 0)
+        {
+            _lastTier0 = 0;
+            _lastTier1 = 0;
+            _lastTier2 = 0;
+            NativeSimd.perfopt_bot_late_clear_bots();
+            return;
+        }
+
+        float mainPx = PerfOptFrameDriver.MainPxScale;
+        float closeDist = Math.Clamp(0.0117f * mainPx, 6.0f, 32.0f);
+        float midDist = Math.Clamp(0.0220f * mainPx, 12.0f, 60.0f);
+        float offFrustumFarDist = Math.Clamp((0.0420f / Math.Max(0.25f, _unscopedIkMinPixels)) * mainPx, 18.0f, 140.0f);
+        float closeSq = closeDist * closeDist;
+        float nearSq = midDist * midDist;
+        float offFrustumFarSq = offFrustumFarDist * offFrustumFarDist;
+
+        int visCapHz = _visibleAiTargetHz;
+        float visCutoffDist = visCapHz > 0 ? _visibleAiFullRateMeters : offFrustumFarDist;
+        float visCutoffSq = visCutoffDist * visCutoffDist;
+        _lastUnscopedIkCutoffM = visCutoffDist;
+
+        // Batch Dual-Frustum AVX2 + FMA3 SIMD classification (MainCamera union active PiP OpticCamera)
+        NativeSimd.perfopt_classify_bots_dual_v2_avx2(
+            count,
+            _px, _py, _pz, _radius, _flags,
+            camPos.x, camPos.y, camPos.z,
+            _planeNx, _planeNy, _planeNz, _planeDist,
+            hasOptic ? 1 : 0,
+            _opticNx, _opticNy, _opticNz, _opticDist,
+            nearSq, offFrustumFarSq,
+            _outTier,
+            _outVisMask);
+
+        int t0 = 0, t1 = 0, t2 = 0, occDemoted = 0, magDisabled = 0, inOpticCount = 0, subpixelVisCount = 0, visCappedCount = 0;
+        int syncCount = 0;
+        int animSyncCount = 0;
+        bool needLateSync = BotLateTickNativeOpt.NeedsBotSync;
+        for (int i = 0; i < count; i++)
+        {
+            BotTrackedState st = _scratchStates[i];
+            _scratchStates[i] = null;
+            if (st == null) continue;
+
+            byte tier = _outTier[i];
+            bool inOptic = (_outVisMask[i] & NativeSimd.VisInOptic) != 0;
+            bool confirmedOccluded = _enableOcclusionCull && st.OccludedScanStreak >= _occlusionConfirmScans && !st.LastVisible;
+            if (inOptic) inOpticCount++;
+            if (!syncOnly)
+            {
+                if (tier == NativeSimd.TierFull) t0++;
+                else if (tier == NativeSimd.TierOffFrustumMid) t1++;
+                else t2++;
+
+                if ((_flags[i] & NativeSimd.FlagOccludedConfirmed) != 0 && tier != NativeSimd.TierFull)
+                {
+                    occDemoted++;
+                }
+
+                if (st.CurrentTier != tier)
+                {
+                    ApplyTier(st.PlayerPtr, st, tier);
+                }
+
+                bool wantMagDisabled = _cullMagVisuals && !st.LastVisible && tier != NativeSimd.TierFull;
+                if (wantMagDisabled != st.MagVisualsDisabled)
+                {
+                    if (wantMagDisabled) SuppressMagVisuals(st);
+                    else RestoreMagVisuals(st);
+                }
+                if (st.MagVisualsDisabled) magDisabled++;
+            }
+
+            if (needLateSync)
+            {
+                byte lateFl = BotLateFlagAi;
+                if (confirmedOccluded || (!st.LastVisible && tier != NativeSimd.TierFull))
+                {
+                    lateFl |= BotLateFlagOccluded;
+                }
+                if ((_flags[i] & NativeSimd.FlagInCombat) != 0)
+                {
+                    lateFl |= BotLateFlagCombat;
+                }
+                if (inOptic)
+                {
+                    lateFl |= BotLateFlagInOptic;
+                }
+                else if ((lateFl & BotLateFlagOccluded) == 0 && st.LastDistSq > visCutoffSq)
+                {
+                    if (visCapHz > 0 || _visibleExemptionMode == 1)
+                    {
+                        lateFl |= BotLateFlagSubpixelFarVis;
+                        subpixelVisCount++;
+                    }
+                }
+                if (st.LastDistSq > closeSq)
+                {
+                    lateFl |= BotLateFlagDistGt8m;
+                    if (st.LastDistSq >= nearSq)
+                    {
+                        lateFl |= BotLateFlagDistGe15m;
+                        if (st.LastDistSq >= offFrustumFarSq)
+                        {
+                            lateFl |= BotLateFlagDistGe30m;
+                        }
+                    }
+                }
+                _syncPlayers[syncCount] = (nuint)st.PlayerPtr;
+                _syncFlags[syncCount] = lateFl;
+                syncCount++;
+            }
+
+            if (syncAnimFilter)
+            {
+                nuint bodyNative = 0;
+                if (st.RealUnityAnimator != null && st.RealUnityAnimator.Pointer != IntPtr.Zero)
+                {
+                    bodyNative = *(nuint*)((byte*)st.RealUnityAnimator.Pointer + _cachedPtrOff);
+                }
+                nuint armsNative = 0;
+                if (st.RealArmsUnityAnimator != null && st.RealArmsUnityAnimator.Pointer != IntPtr.Zero)
+                {
+                    armsNative = *(nuint*)((byte*)st.RealArmsUnityAnimator.Pointer + _cachedPtrOff);
+                }
+                nuint bodyGraphNative = 0;
+                if (st.PlayableAnim != null && st.PlayableAnim.Pointer != IntPtr.Zero
+                    && *(IntPtr*)((byte*)st.PlayableAnim.Pointer + _cachedPtrOff) != IntPtr.Zero)
+                {
+                    PlayableGraph pg = st.PlayableAnim._playableGraph;
+                    nuint h = (nuint)pg.m_Handle;
+                    if (h >= 0x10000u && *(uint*)(h + 0x20u) == (pg.m_Version & 0xFFFFFFFEu))
+                    {
+                        nuint g = *(nuint*)(h + 0x28u);
+                        if (g >= 0x10000u && (*(uint*)(g + 0x38u) & 2u) == 0u)
+                        {
+                            bodyGraphNative = g;
+                        }
+                    }
+                }
+                if (bodyNative != 0 || armsNative != 0 || bodyGraphNative != 0)
+                {
+                    byte effectiveTier = tier;
+                    if (effectiveTier == NativeSimd.TierFull
+                        && !st.LastVisible
+                        && (_flags[i] & NativeSimd.FlagOccludedConfirmed) != 0
+                        && st.LastDistSq > 64.0f)
+                    {
+                        effectiveTier = (st.LastDistSq >= offFrustumFarSq && (_flags[i] & NativeSimd.FlagInCombat) == 0)
+                            ? NativeSimd.TierOffFrustumFar
+                            : NativeSimd.TierOffFrustumMid;
+                    }
+                    else if (visCapHz > 0
+                        && effectiveTier == NativeSimd.TierFull
+                        && !inOptic
+                        && !confirmedOccluded
+                        && st.LastDistSq > visCutoffSq)
+                    {
+                        effectiveTier = NativeSimd.TierVisibleCapped;
+                        visCappedCount++;
+                    }
+                    _animBodyPtrs[animSyncCount] = bodyNative;
+                    _animArmsPtrs[animSyncCount] = armsNative;
+                    _animBodyGraphPtrs[animSyncCount] = bodyGraphNative;
+                    _animPhaseKeys[animSyncCount] = (nuint)st.PlayerPtr;
+                    _animTiers[animSyncCount] = effectiveTier;
+                    _animBuckets[animSyncCount] = (byte)st.Bucket;
+                    animSyncCount++;
+                }
+            }
+        }
+
+        if (needLateSync)
+        {
+            NativeSimd.perfopt_bot_late_sync_bots(syncCount, _syncPlayers, _syncFlags);
+        }
+        if (syncAnimFilter)
+        {
+            UnityAnimFilterOpt.SyncBots(animSyncCount, _animBodyPtrs, _animArmsPtrs, _animBodyGraphPtrs, _animPhaseKeys, _animTiers, _animBuckets);
+        }
+
+        _lastInOpticBots = inOpticCount;
+        _lastSubpixelFarVisBots = subpixelVisCount;
+        _lastVisCappedBots = visCappedCount;
+        if (!syncOnly)
+        {
+            _lastTier0 = t0;
+            _lastTier1 = t1;
+            _lastTier2 = t2;
+            _lastOccludedDemoted = occDemoted;
+            _lastMagDisabled = magDisabled;
+            if (_enabled && _animStrideEnabled)
+            {
+                TickPlayableAnimatorCadence(frame);
+            }
+        }
+    }
+
+    private static void TickPlayableAnimatorCadence(int frame)
+    {
+        float now = Time.time;
+        for (int i = 0; i < ActiveBotList.Count; i++)
+        {
+            BotTrackedState st = ActiveBotList[i];
+            if (st == null || st.BotPtr == IntPtr.Zero || st.PlayerPtr == IntPtr.Zero) continue;
+
+            if (_nativeStateOffsetsValid)
+            {
+                if (*(IntPtr*)((byte*)st.PlayerPtr + _cachedPtrOff) == IntPtr.Zero) continue;
+                if (*(byte*)((byte*)st.BotPtr + _offBotIsDead) != 0) continue;
+                if (*(byte*)((byte*)st.PlayerPtr + _offPlayerIsDead) != 0) continue;
+            }
+
+            if (st.PlayableAnim == null)
+            {
+                if (((frame + st.Bucket) & 31) != 0 || st.Player == null) continue;
+                ResolveAnimators(st.Player, st.BodyAnimator, out st.PlayableAnim, out st.PlayableCuller, out Animator uAnim, out Animator uArmsAnim, out AnimatorCullingMode uCull, out bool hasUCull);
+                if (st.RealUnityAnimator == null && uAnim != null)
+                {
+                    st.RealUnityAnimator = uAnim;
+                    st.OriginalUnityCullMode = uCull;
+                    st.HasOriginalUnityCullMode = hasUCull;
+                }
+                if (st.RealArmsUnityAnimator == null && uArmsAnim != null)
+                {
+                    st.RealArmsUnityAnimator = uArmsAnim;
+                }
+                if (st.PlayableAnim == null) continue;
+            }
+
+            bool fullRate = (st.CurrentTier == NativeSimd.TierFull) || (st.LastDistSq <= NearDistSq);
+            if (!fullRate && st.OccludedScanStreak > 0 && IsAnyCachedRendererVisible(st.BodyRenderers))
+            {
+                st.OccludedScanStreak = 0;
+                st.LastVisible = true;
+                ApplyTier(st.PlayerPtr, st, NativeSimd.TierFull);
+                fullRate = true;
+            }
+
+            try
+            {
+                if (fullRate)
+                {
+                    if (st.PlayableStrided)
+                    {
+                        PlayableGraph g = st.PlayableAnim.Graph;
+                        if (g.IsValid())
+                        {
+                            float catchUp = Mathf.Clamp(now - st.LastPlayableEvalTime, 0f, 0.15f);
+                            if (catchUp > 0.0001f) g.Evaluate(catchUp);
+                            if (!g.IsPlaying()) g.Play();
+                        }
+                        st.PlayableStrided = false;
+                        st.LastPlayableEvalTime = now;
+                    }
+                    continue;
+                }
+
+                PlayableGraph graph = st.PlayableAnim.Graph;
+                if (!graph.IsValid()) continue;
+
+                if (!st.PlayableStrided)
+                {
+                    st.PlayableStrided = true;
+                    st.LastPlayableEvalTime = now;
+                }
+                if (graph.IsPlaying())
+                {
+                    graph.Stop();
+                }
+
+                int mask = (st.CurrentTier == NativeSimd.TierOffFrustumMid || st.LastVisible) ? 3 : 7;
+                if (((frame + st.Bucket) & mask) == 0)
+                {
+                    float dt = Mathf.Clamp(now - st.LastPlayableEvalTime, 0.001f, 0.25f);
+                    st.LastPlayableEvalTime = now;
+                    graph.Evaluate(dt);
+                    _playableEvalCount++;
+                }
+                else if (st.PlayableCuller != null)
+                {
+                    st.PlayableCuller.IsImportantParameterChanged = false;
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void ApplyTier(IntPtr playerPtr, BotTrackedState st, byte tier)
+    {
+        st.CurrentTier = tier;
+        Player player = st.Player;
+        if (player == null) return;
+
+        try
+        {
+            if (tier == NativeSimd.TierFull)
+            {
+                player.EnabledAnimators = st.OriginalMask;
+                if (st.HasOriginalCullMode && st.BodyAnimator != null)
+                {
+                    st.BodyAnimator.cullingMode = st.OriginalCullMode;
+                }
+                if (st.HasOriginalUnityCullMode && st.RealUnityAnimator != null)
+                {
+                    st.RealUnityAnimator.cullingMode = st.OriginalUnityCullMode;
+                }
+            }
+            else if (tier == NativeSimd.TierOffFrustumMid)
+            {
+                // Strip expensive IK/FBBIK/Procedural chains while preserving Thirdperson + Arms skeleton
+                player.EnabledAnimators = st.OriginalMask
+                    & ~(Player.EAnimatorMask.FBBIK | Player.EAnimatorMask.IK | Player.EAnimatorMask.Procedural);
+                if (st.BodyAnimator != null)
+                {
+                    st.BodyAnimator.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                }
+                if (st.RealUnityAnimator != null)
+                {
+                    st.RealUnityAnimator.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                }
+            }
+            else
+            {
+                // Tier 2 Far non-combat off-frustum: retain Thirdperson only
+                player.EnabledAnimators = st.OriginalMask
+                    & ~(Player.EAnimatorMask.FBBIK | Player.EAnimatorMask.IK | Player.EAnimatorMask.Procedural | Player.EAnimatorMask.Arms);
+                if (st.BodyAnimator != null)
+                {
+                    st.BodyAnimator.cullingMode = _farCullCompletely
+                        ? AnimatorCullingMode.CullCompletely
+                        : AnimatorCullingMode.CullUpdateTransforms;
+                }
+                if (st.RealUnityAnimator != null)
+                {
+                    st.RealUnityAnimator.cullingMode = _farCullCompletely
+                        ? AnimatorCullingMode.CullCompletely
+                        : AnimatorCullingMode.CullUpdateTransforms;
+                }
+            }
+        }
+        catch { }
+    }
+}

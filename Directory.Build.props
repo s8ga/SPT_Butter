@@ -1,0 +1,33 @@
+<Project>
+  <PropertyGroup>
+    <ModName>SPT_Butter</ModName>
+    <ModAuthor>s8</ModAuthor>
+    <SptModFolderName>SPT_Butter</SptModFolderName>
+    <ModGuid>com.s8.butter</ModGuid>
+    <Version>0.31.0</Version>
+    <ModLicense>MIT</ModLicense>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <SptVersion>5.0.0</SptVersion>
+    <SptBepInExVersion>6.0.0-be.94</SptBepInExVersion>
+    <SptGameLibsVersion>1.3.5.1-48982.8</SptGameLibsVersion>
+    <SptDoctorAnalyzersVersion>1.4.0</SptDoctorAnalyzersVersion>
+
+    <SptPath Condition="'$(SptPath)' == '' and '$(SPT_PATH)' != ''">$(SPT_PATH)</SptPath>
+    <SptRoot Condition="'$(SptPath)' != ''">$([MSBuild]::EnsureTrailingSlash('$(SptPath)'))</SptRoot>
+
+    <SptDeploy Condition="'$(SptDeploy)' == ''">false</SptDeploy>
+    <SptUseLocalRefs Condition="'$(SptUseLocalRefs)' == ''">false</SptUseLocalRefs>
+    <SptEnableDoctorAnalyzers Condition="'$(SptEnableDoctorAnalyzers)' == ''">true</SptEnableDoctorAnalyzers>
+
+    <SptToolchainDir>$(MSBuildThisFileDirectory)build\</SptToolchainDir>
+    <SptRepoRoot>$(MSBuildThisFileDirectory)</SptRepoRoot>
+
+    <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+</Project>

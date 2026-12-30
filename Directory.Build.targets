@@ -1,0 +1,4 @@
+<Project>
+  <Import Project="$(SptToolchainDir)Spt.Common.targets" Condition="'$(SptModKind)' != ''" />
+  <Import Project="$(SptToolchainDir)Spt.Client.targets" Condition="'$(SptModKind)' == 'Client'" />
+</Project>

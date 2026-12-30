@@ -1,0 +1,22 @@
+# Build outputs
+bin/
+obj/
+Client/bin/
+Client/obj/
+Native/bin/
+Native/obj/
+Package/
+dist/
+References/
+
+# Local IDE / user overrides
+.vs/
+*.user
+Spt.User.props
+packages.lock.json
+
+# Archives & logs
+*.zip
+*.7z
+*.log
+*.etl

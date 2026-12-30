@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <SptModKind>Client</SptModKind>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <RootNamespace>SPT_Butter</RootNamespace>
+    <AssemblyName>SPT_Butter.Client</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Optimize Condition="'$(Configuration)' == 'Release'">true</Optimize>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\Native\bin\SPT_ButterNative.dll" CopyToOutputDirectory="PreserveNewest" Link="SPT_ButterNative.dll" />
+  </ItemGroup>
+
+  <Target Name="SptValidateNativeDlls" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('..\Native\bin\SPT_ButterNative.dll')"
+           Text="SPT_ButterNative.dll missing. Run scripts/build_native.ps1 first." />
+  </Target>
+</Project>
