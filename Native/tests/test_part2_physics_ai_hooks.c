@@ -1510,6 +1510,41 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                             }
                             perfopt_bots_ctrl_update_hook_uninstall();
                         }
+
+                        /* Fail-closed Il2CppMethodInfo +0x00 guard: cur_fn != fn_ptrs[i] must disable mi_live_deref */
+                        {
+                            uintptr_t bad_mi_slots[6];
+                            uintptr_t bad_mi_ptrs[6];
+                            for (int i = 0; i < 6; ++i) {
+                                subs[i].hits = 0;
+                                subs[i].seq_slot = 0;
+                                bad_mi_slots[i] = fn_ptrs[i];
+                                bad_mi_ptrs[i] = (uintptr_t)&bad_mi_slots[i];
+                            }
+                            bad_mi_slots[1] = (uintptr_t)0xDEADBEEFCAFEBABEULL;
+
+                            if (perfopt_bots_ctrl_update_hook_install((uintptr_t)upd_fn, f_offs, fn_ptrs, bad_mi_ptrs) != 1) {
+                                printf("W2A_BOTS_CTRL_TEST_FAIL: fail-closed mi install\n");
+                                w2a_bots_arms_fails++;
+                            } else {
+                                typedef void (*VoidObjFn)(uintptr_t);
+                                VoidObjFn f_upd = (VoidObjFn)(uintptr_t)upd_fn;
+                                perfopt_bots_ctrl_update_hook_set_enabled(1);
+                                f_upd((uintptr_t)fake_bc);
+                                if (subs[1].hits != 1 || (uint32_t)subs[1].seq_slot != (uint32_t)bad_mi_ptrs[1]) {
+                                    printf("W2A_BOTS_CTRL_TEST_FAIL: fail-closed mi initial hits=%d seq=0x%X\n", subs[1].hits, subs[1].seq_slot);
+                                    w2a_bots_arms_fails++;
+                                }
+                                /* Mutating bad_mi_slots[1] afterward must NOT redirect sub[1] because mi_live_deref[1]==0 */
+                                bad_mi_slots[1] = (uintptr_t)patched_sub1;
+                                f_upd((uintptr_t)fake_bc);
+                                if (subs[1].hits != 2 || (uint32_t)subs[1].seq_slot == 0x0000BEEFu) {
+                                    printf("W2A_BOTS_CTRL_TEST_FAIL: fail-closed mi leaked deref hits=%d seq=0x%X\n", subs[1].hits, subs[1].seq_slot);
+                                    w2a_bots_arms_fails++;
+                                }
+                                perfopt_bots_ctrl_update_hook_uninstall();
+                            }
+                        }
                     }
                     (void)van_calls;
                 }

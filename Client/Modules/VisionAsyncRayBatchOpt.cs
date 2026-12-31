@@ -28,8 +28,11 @@ internal static unsafe class VisionAsyncRayBatchOpt
     private static bool _caveRegistered;
     private static bool _raidActive;
     private static volatile bool _userEnabled = true;
+    private static volatile bool _presetBypass;
     private static string _healthDetail = "uninitialized";
     private static string _navProbeResult = "not_probed";
+
+    private static bool EffectiveEnabled => _userEnabled && !_presetBypass;
 
     // Persistent double-buffered NativeArrays (never reallocated per frame) with cached raw pointers (zero IL2CPP interop per ray)
     private static bool _nativeArraysAllocated;
@@ -60,7 +63,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     public static bool Enabled
     {
-        get => _userEnabled;
+        get => EffectiveEnabled;
         set
         {
             if (_userEnabled == value) return;
@@ -72,6 +75,18 @@ internal static unsafe class VisionAsyncRayBatchOpt
             }
             ApplyRuntimeState();
         }
+    }
+
+    internal static void SetPresetBypass(bool bypass)
+    {
+        if (_presetBypass == bypass) return;
+        _presetBypass = bypass;
+        if (bypass)
+        {
+            CompletePendingWithoutPublish();
+            if (_installed) NativeSimd.perfopt_vision_batch_reset();
+        }
+        ApplyRuntimeState();
     }
 
     public static bool IsHealthy => _installed;
@@ -164,7 +179,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     internal static void OnRaidLateUpdate(int frame)
     {
-        if (!_raidActive || !_userEnabled || !_installed || !_nativeArraysAllocated || _hasPending || PerfOptFrameDriver.IsHeadless)
+        if (!_raidActive || !EffectiveEnabled || !_installed || !_nativeArraysAllocated || _hasPending || PerfOptFrameDriver.IsHeadless)
         {
             return;
         }
@@ -266,7 +281,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         uint frame = _pendingFrame;
         _hasPending = false;
         _pendingCount = 0;
-        if (!_raidActive || !_userEnabled || n <= 0) return;
+        if (!_raidActive || !EffectiveEnabled || n <= 0) return;
 
         RaycastHit* pHits = _hitPtrs[bank];
         if (pHits == null) return;
@@ -295,7 +310,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         if (_installed)
         {
             NativeSimd.perfopt_vision_hook_set_enabled(
-                (_raidActive && _userEnabled && !PerfOptFrameDriver.IsHeadless) ? 1 : 0);
+                (_raidActive && EffectiveEnabled && !PerfOptFrameDriver.IsHeadless) ? 1 : 0);
         }
     }
 

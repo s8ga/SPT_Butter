@@ -33,22 +33,33 @@ internal static unsafe class BotsControllerOpt
     private static string _healthDetail = "uninitialized";
 
     private static volatile bool _enabled = true;
+    private static volatile bool _presetBypass;
     private static volatile bool _delinqEnabled = true;
     private static volatile bool _dirtyGateEnabled = true;
     private static int _hostilityStride = 4;
     private static int _hostilityFallbackMs = 333;
 
+    private static bool EffectiveEnabled => _enabled && !_presetBypass;
+
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
 
     public static bool Enabled
     {
-        get => _enabled;
+        get => EffectiveEnabled;
         set
         {
             if (_enabled == value) return;
             _enabled = value;
             ApplyEnableFlags(PerfOptFrameDriver.IsInRaid);
         }
+    }
+
+    internal static void SetPresetBypass(bool bypass)
+    {
+        if (_presetBypass == bypass) return;
+        _presetBypass = bypass;
+        ApplyEnableFlags(PerfOptFrameDriver.IsInRaid);
+        if (bypass) ResetState();
     }
 
     public static int HostilityStride
@@ -384,7 +395,7 @@ internal static unsafe class BotsControllerOpt
 
     private static void ApplyEnableFlags(bool inRaid)
     {
-        int active = (_enabled && inRaid) ? 1 : 0;
+        int active = (EffectiveEnabled && inRaid) ? 1 : 0;
         if (_updateInstalled) NativeSimd.perfopt_bots_ctrl_update_hook_set_enabled(active);
         if (_hostilityInstalled) NativeSimd.perfopt_hostility_hook_set_enabled(active);
         ApplyP3Flags(inRaid);
@@ -393,7 +404,7 @@ internal static unsafe class BotsControllerOpt
     private static void ApplyP3Flags(bool inRaid)
     {
         if (!_hostilityInstalled) return;
-        bool active = _enabled && inRaid;
+        bool active = EffectiveEnabled && inRaid;
         NativeSimd.perfopt_hostility_p3_set_enabled(
             (active && _delinqEnabled) ? 1 : 0,
             (active && _dirtyGateEnabled) ? 1 : 0);
@@ -499,7 +510,7 @@ internal static unsafe class BotsControllerOpt
 
     private static void EnsureSortedInfosCapacity(global::BotEnemiesController inst)
     {
-        if (!_enabled || inst == null) return;
+        if (!EffectiveEnabled || inst == null) return;
         int count = inst._countEnemies;
         if (count < 0) count = 0;
         int needed = count + 4;
@@ -546,7 +557,7 @@ internal static unsafe class BotsControllerOpt
         [PatchPrefix]
         private static bool Prefix(global::BotEnemiesController __instance, IPlayer info)
         {
-            if (!_enabled || __instance == null) return true;
+            if (!EffectiveEnabled || __instance == null) return true;
             if (info == null) return false;
             try
             {

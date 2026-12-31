@@ -66,6 +66,7 @@ public sealed class Plugin : BasePlugin
             return;
         }
         NativeSimd.InitializeResolver();
+        PerfOptFrameDriver.RefreshFikaTopology();
 
         var advHidden = new ConfigurationManagerAttributes { IsAdvanced = true, Browsable = false };
         var advTag = new ConfigurationManagerAttributes { IsAdvanced = true };

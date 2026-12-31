@@ -211,7 +211,11 @@ internal static unsafe partial class BotLateTickNativeOpt
         }
     }
 
-    public static bool NeedsBotSync => Enabled || (PhysicsRaycastCacheOpt.Instance.Enabled && PhysicsRaycastCacheOpt.Instance.TierAwareEnabled) || CombatCoverPairOpt.Enabled;
+    public static bool NeedsBotSync =>
+        !BotAnimCullOpt.EngineAndPhysicsOnly
+        && (Enabled
+            || (PhysicsRaycastCacheOpt.Instance.Enabled && PhysicsRaycastCacheOpt.Instance.TierAwareEnabled)
+            || CombatCoverPairOpt.Enabled);
 
     public static void GetWovStats(out ulong skipped, out ulong executed, out double skipPct, out nuint site)
     {
@@ -350,6 +354,7 @@ internal static unsafe partial class BotLateTickNativeOpt
             {
                 enabled = BotLateTickNativeOpt.Enabled,
                 healthy = IsHealthy,
+                needs_bot_sync = NeedsBotSync,
                 wov_enabled = BotLateTickNativeOpt.Enabled,
                 wov_stride_visible = StrideVisibleWov,
                 wov_skip_combat = SkipCombatWeaponOverlap,

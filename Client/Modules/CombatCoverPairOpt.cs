@@ -32,10 +32,13 @@ internal static unsafe class CombatCoverPairOpt
     private static string _healthDetail = "uninitialized";
 
     private static volatile bool _userEnabled = true;
+    private static volatile bool _presetBypass;
     private static volatile bool _coverBurstEnabled = true;
     private static volatile bool _ecorePairEnabled = true;
     private static int _coverMaxPerFrame = 12;
     private static int _coverFrameBudgetUs = 250;
+
+    private static bool EffectiveEnabled => _userEnabled && !_presetBypass;
 
     // Native offsets for main-thread O(N) position gather into unmanaged staging buffers.
     private static int _cachedPtrOff = Il2CppLookup.FallbackCachedPtrOffset;
@@ -61,13 +64,25 @@ internal static unsafe class CombatCoverPairOpt
 
     public static bool Enabled
     {
-        get => _userEnabled;
+        get => EffectiveEnabled;
         set
         {
             if (_userEnabled == value) return;
             _userEnabled = value;
             ApplyRuntimeState();
         }
+    }
+
+    internal static void SetPresetBypass(bool bypass)
+    {
+        if (_presetBypass == bypass) return;
+        _presetBypass = bypass;
+        if (bypass)
+        {
+            if (_coverInstalled) NativeSimd.perfopt_cover_cache_reset();
+            if (_pairInstalled) NativeSimd.perfopt_pair_table_reset();
+        }
+        ApplyRuntimeState();
     }
 
     public static bool CoverBurstEnabled
@@ -242,7 +257,7 @@ internal static unsafe class CombatCoverPairOpt
 
     public static void OnRaidUpdate(int frame)
     {
-        if (!_raidActive || !_userEnabled || !_ecorePairEnabled || !_pairInstalled || !_posGatherReady)
+        if (!_raidActive || !EffectiveEnabled || !_ecorePairEnabled || !_pairInstalled || !_posGatherReady)
         {
             return;
         }
@@ -315,7 +330,7 @@ internal static unsafe class CombatCoverPairOpt
 
     private static void ApplyRuntimeState()
     {
-        bool active = _raidActive && _userEnabled;
+        bool active = _raidActive && EffectiveEnabled;
         if (_coverInstalled)
         {
             NativeSimd.perfopt_cover_hook_set_headless_mode(PerfOptFrameDriver.IsHeadless ? 1 : 0);

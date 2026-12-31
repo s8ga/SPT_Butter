@@ -202,6 +202,7 @@ internal static unsafe class PerfOptFrameDriver
         bool fikaServer = SafeInvokeBool(_fikaGetIsServer);
         bool fikaClient = SafeInvokeBool(_fikaGetIsClient);
 
+        bool prevHeadless = IsHeadless;
         IsFikaLoaded = Il2CppLookup.IsPluginLoaded("com.fika.core") || _fikaTypeFound;
         bool headless = Application.isBatchMode
             || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null
@@ -224,6 +225,11 @@ internal static unsafe class PerfOptFrameDriver
         else
         {
             Topology = RaidTopology.SinglePlayer;
+        }
+
+        if (IsHeadless != prevHeadless)
+        {
+            CpuAffinityOpt.ReapplyPolicy();
         }
     }
 

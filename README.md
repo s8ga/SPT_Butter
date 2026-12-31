@@ -10,6 +10,14 @@ High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player
 
 ---
 
+## Expected Gains (CPU vs. GPU Bound)
+
+- **Where `SPT_Butter` delivers major FPS gains (CPU / Main-Thread Bound)**: Heavy AI raids (`Streets`, `Customs`, `Reserve`, `Lighthouse`, Fika Host / Headless), scoping with PiP optics in bot-dense areas, and mid-to-late raid firefight spikes where Unity's main thread (`PlayerLoop` / AI / animation / PhysX queries) is the bottleneck.
+- **Where average FPS will NOT increase (GPU Bound)**: If your GPU is pinned at **`95–99%` utilization** (4K, high supersampling/SSAA, heavy post-processing/lighting/visibility shader mods, or VRAM saturation where GPU frame time exceeds CPU main-thread frame time), **no CPU optimization mod can raise your average framerate ceiling**. In GPU-bound setups, `SPT_Butter` still stabilizes **1% lows** and eliminates AI spawn/combat main-thread hitches, or unlocks higher headroom once graphics load is lowered.
+- **Quick Bottleneck Self-Check**: Temporarily drop resolution to `1080p` or `0.5x` resampling — if FPS jumps significantly, you were GPU-bound; if FPS barely moves, you are CPU main-thread bound (where `SPT_Butter` shines).
+
+---
+
 ## Requirements
 
 | Component | Target Build | Notes |

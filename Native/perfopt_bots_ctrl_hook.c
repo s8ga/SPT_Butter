@@ -619,7 +619,7 @@ PERFOPT_API int32_t perfopt_bots_ctrl_update_hook_install(
                     | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0u)
             {
                 const uintptr_t cur_fn = *(const uintptr_t*)mi;
-                if (cur_fn != 0u) {
+                if (cur_fn != 0u && cur_fn == fn_ptrs[i]) {
                     g_bots_ctrl_update.mi_live_deref[i] = 1u;
                 }
             }

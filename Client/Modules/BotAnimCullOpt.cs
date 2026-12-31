@@ -365,6 +365,11 @@ internal static unsafe partial class BotAnimCullOpt
             BotLateTickNativeOpt.SetPresetBypass(bypass);
             UnityAnimFilterOpt.Instance.SetPresetBypass(bypass);
             BotCombatRayNativeOpt.Instance.SetPresetBypass(bypass);
+            BotCastNativeOpt.Instance.SetPresetBypass(bypass);
+            BotsControllerOpt.SetPresetBypass(bypass);
+            BotHearingPathOpt.SetPresetBypass(bypass);
+            CombatCoverPairOpt.SetPresetBypass(bypass);
+            VisionAsyncRayBatchOpt.SetPresetBypass(bypass);
         }
     }
 

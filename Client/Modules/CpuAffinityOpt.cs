@@ -226,6 +226,14 @@ internal static class CpuAffinityOpt
         ApplyCurrentPolicy();
     }
 
+    internal static void ReapplyPolicy()
+    {
+        if (_initialized && _enabled)
+        {
+            ApplyCurrentPolicy();
+        }
+    }
+
     public static void CaptureMainThreadOnUpdate()
     {
         if (_mainThreadHandle != IntPtr.Zero) return;

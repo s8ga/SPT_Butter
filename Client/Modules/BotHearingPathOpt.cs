@@ -62,6 +62,7 @@ internal static class BotHearingPathOpt
     private static CheckOnDestinationsPrevPatch _checkPrevPatch;
 
     private static volatile bool _enabled = true;
+    private static volatile bool _presetBypass;
     private static bool _sainLoaded;
     private static bool _isHealthy;
     private static string _healthDetail = "uninitialized";
@@ -79,17 +80,26 @@ internal static class BotHearingPathOpt
     private static long _budgetThrottled;
     private static long _pathsCalculated;
 
+    private static bool EffectiveEnabled => _enabled && !_presetBypass;
+
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
 
     public static bool Enabled
     {
-        get => _enabled;
+        get => EffectiveEnabled;
         set
         {
             if (_enabled == value) return;
             _enabled = value;
             ClearCaches();
         }
+    }
+
+    internal static void SetPresetBypass(bool bypass)
+    {
+        if (_presetBypass == bypass) return;
+        _presetBypass = bypass;
+        if (bypass) ClearCaches();
     }
 
     public static int MaxPathsPerFrame
@@ -273,7 +283,7 @@ internal static class BotHearingPathOpt
             out ulong __state)
         {
             __state = 0;
-            if (!_enabled || __instance == null || __instance.Pointer == IntPtr.Zero) return true;
+            if (!EffectiveEnabled || __instance == null || __instance.Pointer == IntPtr.Zero) return true;
             if (_sainLoaded && owner != null && owner.Memory != null && owner.Memory.HaveEnemy)
             {
                 return true;
@@ -324,7 +334,7 @@ internal static class BotHearingPathOpt
             global::PlaceForCheck __result,
             ulong __state)
         {
-            if (__state == 0 || !_enabled || __instance == null || __instance.Pointer == IntPtr.Zero) return;
+            if (__state == 0 || !EffectiveEnabled || __instance == null || __instance.Pointer == IntPtr.Zero) return;
             if (__result == null || __result.Pointer == IntPtr.Zero) return;
 
             IntPtr grpPtr = __instance.Pointer;
@@ -398,7 +408,7 @@ internal static class BotHearingPathOpt
             out PrevCheckState __state)
         {
             __state = default;
-            if (!_enabled || place2check == null || place2check.Pointer == IntPtr.Zero) return true;
+            if (!EffectiveEnabled || place2check == null || place2check.Pointer == IntPtr.Zero) return true;
 
             _totalCalls++;
             Vector3 to = place2check.Position;
@@ -476,7 +486,7 @@ internal static class BotHearingPathOpt
                     }
                 }
             }
-            if (__state.Key == 0 || !_enabled || place2check == null || place2check.Pointer == IntPtr.Zero) return;
+            if (__state.Key == 0 || !EffectiveEnabled || place2check == null || place2check.Pointer == IntPtr.Zero) return;
 
             Vector3 to = place2check.Position;
             int fx = Q(pos.x, PathCacheCellMeters), fy = Q(pos.y, PathCacheCellMeters), fz = Q(pos.z, PathCacheCellMeters);
