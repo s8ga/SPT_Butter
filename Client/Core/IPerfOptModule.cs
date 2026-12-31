@@ -54,3 +54,12 @@ internal interface ICodeCaveProvider
 {
     void RegisterCodeCaves();
 }
+
+/// <summary>
+/// Implemented by modules whose `GameAssembly.dll` native x64 hooks are deferred from `Plugin.Load()` (T0)
+/// until post-chainloader frame 1 (T1) so all third-party plugins have installed their Harmony/native detours.
+/// </summary>
+internal interface IDeferredNativeHookModule
+{
+    void InstallDeferredNativeHooks();
+}

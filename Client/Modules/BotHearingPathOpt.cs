@@ -6,6 +6,7 @@ using System.Threading;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using SPT_Butter.Core;
+using SPT_Butter.Interop;
 using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
@@ -150,6 +151,12 @@ internal static class BotHearingPathOpt
         _isHealthy = addOk && prevOk;
         _healthDetail = _isHealthy ? "ok" : string.Join("; ", errors);
         _enabled = initialEnabled && _isHealthy;
+    }
+
+    internal static void RefreshPostChainloaderInterop()
+    {
+        _sainLoaded = Il2CppLookup.IsPluginLoaded("me.sol.sain")
+            || Il2CppLookup.IsPluginLoaded("SAIN");
     }
 
     public static void ClearCaches()

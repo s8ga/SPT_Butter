@@ -86,15 +86,29 @@ internal sealed unsafe class PhysicsRaycastCacheOpt : SingleNativeHookModule
         _maxAgeFrames = Math.Clamp(maxAgeFrames, 1, 60);
         _flatMaxXzDist = Math.Clamp(flatMaxXzDist, 0.015f, 0.25f);
         _tierAwareEnabled = tierAwareEnabled;
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
 
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool mcOk = Il2CppLookup.TryGetDirectMethod(
+        bool mcOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(MovementContext),
             nameof(MovementContext.GroundCollisionRaycast),
             new[] { typeof(Ray), typeof(float), typeof(float), typeof(float), typeof(RaycastHit).MakeByRefType() },
+            "MovementContext.GroundCollisionRaycast",
+            out System.Reflection.MethodBase mcMethod,
             out _,
             out _mcGroundBasePtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("MovementContext.GroundCollisionRaycast", yieldReason);
+            return;
+        }
 
         bool playerOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_player", out int offMcPlayer, errors);
 
@@ -107,20 +121,23 @@ internal sealed unsafe class PhysicsRaycastCacheOpt : SingleNativeHookModule
         nuint installedSite = 0;
         bool ok = NativeSimd.perfopt_install_ground_ray_hook((nuint)_mcGroundBasePtr, offMcPlayer, &installedSite) != 0;
 
-        CompleteInstall(
-            initialEnabled,
+        if (CompleteInstall(
+            UserEnabled,
             ok,
             $"x64 10B prologue/mask mismatch in GroundCollisionRaycast (base=0x{_mcGroundBasePtr:X})",
             applyInitialParams: () =>
             {
                 NativeSimd.perfopt_ground_ray_hook_set_params(_maxAgeFrames, _flatMaxXzDist);
-                NativeSimd.perfopt_set_ground_ray_tier_enabled(tierAwareEnabled ? 1 : 0);
+                NativeSimd.perfopt_set_ground_ray_tier_enabled(_tierAwareEnabled ? 1 : 0);
             },
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[PhysicsRaycastCacheOpt] Installed native x64 GroundCollisionRaycast prologue cache at 0x{site:X} (FlatXZ={_flatMaxXzDist:F2}m, TierAware={tierAwareEnabled}, Enabled={initialEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
-            });
+                Plugin.Log?.LogInfo($"[PhysicsRaycastCacheOpt] Installed native x64 GroundCollisionRaycast prologue cache at 0x{site:X} (FlatXZ={_flatMaxXzDist:F2}m, TierAware={_tierAwareEnabled}, Enabled={UserEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
+            }))
+        {
+            BindPrologueLateGuard(mcMethod, "MovementContext.GroundCollisionRaycast");
+        }
     }
 
     protected override void RegisterExtraMutators(PerfOptMutatorTable mutators)

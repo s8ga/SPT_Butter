@@ -78,14 +78,28 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
     {
         _maxAgeFrames = Math.Clamp(maxAgeFrames, 1, 60);
         _maxXzDist = Math.Clamp(maxXzDist, 0.05f, 0.80f);
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
+
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool castOk = Il2CppLookup.TryGetDirectMethod(
+        bool castOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(global::BotMover),
             nameof(global::BotMover.CastFromPos),
             new[] { typeof(Vector3), typeof(bool) },
+            "BotMover.CastFromPos",
             out _,
             out _castBasePtr,
+            out bool castYielded,
+            out string castReason,
             errors);
+
+        if (castYielded)
+        {
+            YieldInstall("BotMover.CastFromPos", castReason);
+            return;
+        }
 
         bool rayOk = Il2CppLookup.TryGetDirectMethod(
             typeof(Physics),
@@ -101,12 +115,6 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
             return;
         }
 
-        if (!Il2CppLookup.IsAddressInGameAssembly(_castBasePtr))
-        {
-            YieldInstall("BotMover.CastFromPos", "external native redirect outside GameAssembly.dll");
-            return;
-        }
-
         bool ok = NativeSimd.perfopt_bot_ray_hook_install(
             (nuint)_castBasePtr,
             ScanStartOffset,
@@ -114,14 +122,14 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
             (nuint)_raycastTargetPtr) != 0;
 
         CompleteInstall(
-            initialEnabled,
+            UserEnabled,
             ok,
             $"x64 callsite mismatch in BotMover.CastFromPos [0x{ScanStartOffset:X}..0x{ScanEndOffset:X}] (target=0x{_raycastTargetPtr:X})",
             applyInitialParams: () => NativeSimd.perfopt_bot_ray_hook_set_params(_maxAgeFrames, _maxXzDist),
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[BotCastNativeOpt] Installed native x64 raycast cache at 0x{site:X} (CastFromPos=0x{_castBasePtr:X}+0x{(ulong)site - (ulong)_castBasePtr:X}, Enabled={initialEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
+                Plugin.Log?.LogInfo($"[BotCastNativeOpt] Installed native x64 raycast cache at 0x{site:X} (CastFromPos=0x{_castBasePtr:X}+0x{(ulong)site - (ulong)_castBasePtr:X}, Enabled={UserEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
             });
     }
 

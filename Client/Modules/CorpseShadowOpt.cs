@@ -180,6 +180,26 @@ internal static unsafe class CorpseShadowOpt
         }
     }
 
+    internal static void RefreshPostChainloaderInterop()
+    {
+        _hollywoodFxPresent = Il2CppLookup.IsPluginLoaded("com.janky.hollywoodfx");
+        if (!_yieldedToDbbag && Il2CppLookup.IsPluginLoaded("atsuko.bloodandgore"))
+        {
+            _enabled = false;
+            RestoreAllTrackedShadows();
+            PatchHelper.SafeDisable(ref _playerPoolGetPatch);
+            PatchHelper.SafeDisable(ref _poolReturnPatch);
+            PatchHelper.SafeDisable(ref _killPatch);
+            PatchHelper.SafeDisable(ref _removeLootPatch);
+            PatchHelper.SafeDisable(ref _createRagdollPatch);
+            PatchHelper.SafeDisable(ref _playerOnDeadPatch);
+            _yieldedToDbbag = true;
+            _isHealthy = true;
+            _healthDetail = "yielded (atsuko.bloodandgore)";
+            Il2CppLookup.RecordYieldedSubHook("CorpseShadowOpt", "atsuko.bloodandgore");
+        }
+    }
+
     public static void OnRaidExit()
     {
         RestoreAllTrackedShadows();

@@ -13,6 +13,8 @@ namespace SPT_Butter.Modules;
 /// </summary>
 internal sealed unsafe class AudioSourceCullNativeOpt : SingleNativeHookModule
 {
+    private int _maxAgeFrames = 16;
+
     public static AudioSourceCullNativeOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
 
@@ -30,10 +32,11 @@ internal sealed unsafe class AudioSourceCullNativeOpt : SingleNativeHookModule
 
     public int MaxAgeFrames
     {
-        get => IsLocallyInstalled ? NativeSimd.perfopt_audio_pos_hook_get_max_age() : 16;
+        get => IsLocallyInstalled ? NativeSimd.perfopt_audio_pos_hook_get_max_age() : _maxAgeFrames;
         set
         {
-            if (IsLocallyInstalled) NativeSimd.perfopt_audio_pos_hook_set_max_age(Math.Clamp(value, 1, 64));
+            _maxAgeFrames = Math.Clamp(value, 1, 64);
+            if (IsLocallyInstalled) NativeSimd.perfopt_audio_pos_hook_set_max_age(_maxAgeFrames);
         }
     }
 
@@ -42,14 +45,30 @@ internal sealed unsafe class AudioSourceCullNativeOpt : SingleNativeHookModule
 
     private void InitializeCore(bool initialEnabled, int maxAgeFrames)
     {
+        _maxAgeFrames = Math.Clamp(maxAgeFrames, 1, 64);
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
+
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool okPtr = Il2CppLookup.TryGetDirectMethod(
+        bool okPtr = Il2CppLookup.TryResolvePrologueTarget(
             typeof(global::Audio.AudioCulling.AudioSourceCullingHandler),
             nameof(global::Audio.AudioCulling.AudioSourceCullingHandler.GetPosition),
             new[] { typeof(UnityEngine.AudioSource) },
+            "AudioSourceCullingHandler.GetPosition",
+            out System.Reflection.MethodBase gpMethod,
             out _,
             out IntPtr fnPtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("AudioSourceCullingHandler.GetPosition", yieldReason);
+            return;
+        }
 
         if (!okPtr || fnPtr == IntPtr.Zero)
         {
@@ -59,17 +78,20 @@ internal sealed unsafe class AudioSourceCullNativeOpt : SingleNativeHookModule
 
         int cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
         bool ok = NativeSimd.perfopt_audio_pos_hook_install((nuint)fnPtr, cachedPtrOff) != 0;
-        CompleteInstall(
-            initialEnabled,
+        if (CompleteInstall(
+            UserEnabled,
             ok,
             $"AudioSourceCullingHandler.GetPosition 10B prologue mismatch at 0x{fnPtr:X}",
-            applyInitialParams: () => NativeSimd.perfopt_audio_pos_hook_set_max_age(Math.Clamp(maxAgeFrames, 1, 64)),
+            applyInitialParams: () => NativeSimd.perfopt_audio_pos_hook_set_max_age(_maxAgeFrames),
             logInstalled: () =>
             {
                 ulong hits = 0, misses = 0; nuint site = 0;
                 NativeSimd.perfopt_audio_pos_hook_get_stats(&hits, &misses, &site);
-                Plugin.Log?.LogInfo($"[AudioSourceCullNativeOpt] Installed 10B GetPosition cache at 0x{site:X} (MaxAge={maxAgeFrames}f, Enabled={initialEnabled}).");
-            });
+                Plugin.Log?.LogInfo($"[AudioSourceCullNativeOpt] Installed 10B GetPosition cache at 0x{site:X} (MaxAge={_maxAgeFrames}f, Enabled={UserEnabled}).");
+            }))
+        {
+            BindPrologueLateGuard(gpMethod, "AudioSourceCullingHandler.GetPosition");
+        }
     }
 
     protected override void RegisterExtraMutators(PerfOptMutatorTable mutators)

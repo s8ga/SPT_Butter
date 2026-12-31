@@ -67,15 +67,29 @@ internal sealed unsafe class OverlapLnNativeOpt : SingleNativeHookModule
     {
         _localMaxAge = Math.Clamp(localMaxAge, 0, 16);
         _botMaxAge = Math.Clamp(botMaxAge, 0, 60);
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
 
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool ovlnOk = Il2CppLookup.TryGetDirectMethod(
+        bool ovlnOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(Player.FirearmController),
             nameof(Player.FirearmController.OverlapLn),
             new[] { typeof(Vector3), typeof(float), typeof(bool).MakeByRefType(), typeof(Il2CppSystem.Nullable<Vector3>) },
+            "FirearmController.OverlapLn",
+            out System.Reflection.MethodBase ovlnMethod,
             out _,
             out IntPtr ovlnPtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("FirearmController.OverlapLn", yieldReason);
+            return;
+        }
 
         bool getUpOk = Il2CppLookup.TryGetDirectMethod(
             typeof(Transform),
@@ -100,16 +114,19 @@ internal sealed unsafe class OverlapLnNativeOpt : SingleNativeHookModule
         bool ok = NativeSimd.perfopt_ovln_hook_install(
             (nuint)ovlnPtr, (nuint)getUpPtr, offWeaponRoot, offFcPlayer) != 0;
 
-        CompleteInstall(
-            initialEnabled,
+        if (CompleteInstall(
+            UserEnabled,
             ok,
             $"OverlapLn 14B prologue x64 signature mismatch at 0x{ovlnPtr:X}",
             applyInitialParams: () => NativeSimd.perfopt_ovln_hook_set_params(_localMaxAge, _botMaxAge),
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[OverlapLnNativeOpt] Installed native x64 OverlapLn cache at 0x{site:X} (GetUp=0x{getUpPtr:X}, WR=+0x{offWeaponRoot:X}, Player=+0x{offFcPlayer:X}, LocalMaxAge={_localMaxAge}f, BotMaxAge={_botMaxAge}f, Enabled={initialEnabled}).");
-            });
+                Plugin.Log?.LogInfo($"[OverlapLnNativeOpt] Installed native x64 OverlapLn cache at 0x{site:X} (GetUp=0x{getUpPtr:X}, WR=+0x{offWeaponRoot:X}, Player=+0x{offFcPlayer:X}, LocalMaxAge={_localMaxAge}f, BotMaxAge={_botMaxAge}f, Enabled={UserEnabled}).");
+            }))
+        {
+            BindPrologueLateGuard(ovlnMethod, "FirearmController.OverlapLn");
+        }
     }
 
     protected override void RegisterExtraMutators(PerfOptMutatorTable mutators)

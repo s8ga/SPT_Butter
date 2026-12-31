@@ -19,11 +19,22 @@ namespace SPT_Butter.Modules;
 /// </summary>
 internal static unsafe class BotsControllerOpt
 {
+    private static bool _deferPending;
     private static bool _updateInstalled;
     private static bool _hostilityInstalled;
     private static bool _delinqInstalled;
+    private static bool _updateYielded;
+    private static bool _hostilityYielded;
+    private static bool _updateLateYielded;
+    private static bool _hostilityLateYielded;
+    private static MethodBase _updateMethod;
+    private static MethodBase _hostilityMethod;
+    private static MethodBase _addEnemyMethod;
+    private static MethodBase _remEnemyMethod;
+    private static MethodBase _neutralsMethod;
     private static BotEnemiesSetInfoPatch _enemiesSetInfoPatch;
     private static BotEnemiesRemovePatch _enemiesRemovePatch;
+    private static readonly List<string> _t0Errors = new(2);
     private static long _sortedInfosExpansions;
     private static int _eventMask;
     private static bool _updateCaveRegistered;
@@ -105,7 +116,7 @@ internal static unsafe class BotsControllerOpt
     }
 
     public static bool DispatchReady => _dispatchReady;
-    public static bool IsHealthy => _updateInstalled && _hostilityInstalled;
+    public static bool IsHealthy => _deferPending || ((_updateInstalled || _updateYielded) && (_hostilityInstalled || _hostilityYielded));
     public static string HealthDetail => _healthDetail;
 
     public static long DirectDispatchFrames
@@ -169,77 +180,135 @@ internal static unsafe class BotsControllerOpt
         bool dirtyGateEnabled = true,
         int fallbackMs = 333)
     {
+        _updateInstalled = false;
+        _hostilityInstalled = false;
+        _delinqInstalled = false;
+        _updateYielded = false;
+        _hostilityYielded = false;
+        _updateLateYielded = false;
+        _hostilityLateYielded = false;
+        _updateMethod = null;
+        _hostilityMethod = null;
+        _addEnemyMethod = null;
+        _remEnemyMethod = null;
+        _neutralsMethod = null;
+        _eventMask = 0;
+        _dispatchReady = false;
+        _t0Errors.Clear();
+
+        _enabled = initialEnabled;
         _hostilityStride = Math.Clamp(hostilityStride, 1, 16);
         _delinqEnabled = delinqEnabled;
         _dirtyGateEnabled = dirtyGateEnabled;
         _hostilityFallbackMs = Math.Clamp(fallbackMs, 0, 2000);
-        int cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
-
-        var errors = new List<string>();
-
-        bool updTargetOk = Il2CppLookup.TryGetDirectMethod(
-            typeof(BotsController), "UpdateByUnity", Type.EmptyTypes, out _, out IntPtr fnUpdateByUnity, errors);
-
-        bool fieldsOk =
-            Il2CppLookup.TryGetFieldOffset<BotsController>("ArtilleryZonesController", out int offArtillery, errors)
-            & Il2CppLookup.TryGetFieldOffset<BotsController>("AICoreController", out int offAiCore, errors)
-            & Il2CppLookup.TryGetFieldOffset<BotsController>("BotSmokesVisionSystem", out int offSmokes, errors)
-            & Il2CppLookup.TryGetFieldOffset<BotsController>("AiTaskManager", out int offTaskMgr, errors)
-            & Il2CppLookup.TryGetFieldOffset<BotsController>("Bots", out int offBots, errors)
-            & Il2CppLookup.TryGetFieldOffset<BotsController>("EventsController", out int offEvents, errors);
-
-        bool methodsOk =
-            Il2CppLookup.TryGetDirectMethod(typeof(BotArtilleryZonesController), "ManualUpdate", Type.EmptyTypes, out IntPtr miArtillery, out IntPtr fnArtillery, errors)
-            & Il2CppLookup.TryGetDirectMethod(typeof(global::AICoreController), "Update", Type.EmptyTypes, out IntPtr miAiCore, out IntPtr fnAiCore, errors)
-            & Il2CppLookup.TryGetDirectMethod(typeof(BotsSmokesVisionSystem), "Update", Type.EmptyTypes, out IntPtr miSmokes, out IntPtr fnSmokes, errors)
-            & Il2CppLookup.TryGetDirectMethod(typeof(global::AITaskManager), "Update", Type.EmptyTypes, out IntPtr miTaskMgr, out IntPtr fnTaskMgr, errors)
-            & Il2CppLookup.TryGetDirectMethod(typeof(global::BotsList), "UpdateByUnity", Type.EmptyTypes, out IntPtr miBots, out IntPtr fnBots, errors)
-            & Il2CppLookup.TryGetDirectMethod(typeof(global::BotsEventsController), "ManualUpdate", Type.EmptyTypes, out IntPtr miEvents, out IntPtr fnEvents, errors);
-
-        _dispatchReady = updTargetOk && fieldsOk && methodsOk && fnUpdateByUnity != IntPtr.Zero;
-        if (_dispatchReady)
-        {
-            int* offs = stackalloc int[6] { offArtillery, offAiCore, offSmokes, offTaskMgr, offBots, offEvents };
-            nuint* fns = stackalloc nuint[6] { (nuint)fnArtillery, (nuint)fnAiCore, (nuint)fnSmokes, (nuint)fnTaskMgr, (nuint)fnBots, (nuint)fnEvents };
-            nuint* mis = stackalloc nuint[6] { (nuint)miArtillery, (nuint)miAiCore, (nuint)miSmokes, (nuint)miTaskMgr, (nuint)miBots, (nuint)miEvents };
-            _updateInstalled = NativeSimd.perfopt_bots_ctrl_update_hook_install(
-                (nuint)fnUpdateByUnity, offs, fns, mis) != 0;
-            if (!_updateInstalled)
-            {
-                errors.Add("BotsController.UpdateByUnity 15B prologue x64 signature mismatch");
-            }
-        }
-
-        bool hosTargetOk = Il2CppLookup.TryGetDirectMethod(
-            typeof(global::BotGroupHostility), "UpdateHostilityStatusForAllPlayers", Type.EmptyTypes, out _, out IntPtr fnHostility, errors);
-
-        _worldStampOffsetsValid =
-            Il2CppLookup.TryGetFieldOffset<GameWorld>("RegisteredPlayers", out int offGwRegPlayers, errors)
-            & Il2CppLookup.TryGetFieldOffset<Il2CppSystem.Collections.Generic.List<IPlayer>>("_size", out int offListSize, errors)
-            & Il2CppLookup.TryGetFieldOffset<Il2CppSystem.Collections.Generic.List<IPlayer>>("_version", out int offListVersion, errors);
-
-        if (hosTargetOk && _worldStampOffsetsValid && fnHostility != IntPtr.Zero)
-        {
-            _hostilityInstalled = NativeSimd.perfopt_hostility_hook_install(
-                (nuint)fnHostility, offGwRegPlayers, offListSize, offListVersion, cachedPtrOff) != 0;
-            if (!_hostilityInstalled)
-            {
-                errors.Add("BotGroupHostility.UpdateHostilityStatusForAllPlayers 15B prologue x64 signature mismatch");
-            }
-            else
-            {
-                NativeSimd.perfopt_hostility_hook_set_stride(_hostilityStride);
-                NativeSimd.perfopt_hostility_set_fallback_ms(_hostilityFallbackMs);
-                ConfigureHostilityP3(fnHostility);
-            }
-        }
 
         bool enemiesSetOk = PatchHelper.TryEnable(ref _enemiesSetInfoPatch, "bots_controller_opt", out string errSetInfo);
         bool enemiesRemOk = PatchHelper.TryEnable(ref _enemiesRemovePatch, "bots_controller_opt", out string errRemInfo);
-        if (!enemiesSetOk) errors.Add(errSetInfo);
-        if (!enemiesRemOk) errors.Add(errRemInfo);
+        if (!enemiesSetOk && !string.IsNullOrEmpty(errSetInfo)) _t0Errors.Add(errSetInfo);
+        if (!enemiesRemOk && !string.IsNullOrEmpty(errRemInfo)) _t0Errors.Add(errRemInfo);
 
-        _enabled = initialEnabled && (_updateInstalled || _hostilityInstalled);
+        _deferPending = true;
+        _healthDetail = "deferred_post_chainloader";
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
+
+        int cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
+        var errors = new List<string>(_t0Errors);
+
+        bool updTargetOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(BotsController),
+            "UpdateByUnity",
+            Type.EmptyTypes,
+            "BotsController.UpdateByUnity",
+            out MethodBase updMethod,
+            out _,
+            out IntPtr fnUpdateByUnity,
+            out _updateYielded,
+            out _,
+            errors);
+
+        if (!_updateYielded && updTargetOk && fnUpdateByUnity != IntPtr.Zero)
+        {
+            bool fieldsOk =
+                Il2CppLookup.TryGetFieldOffset<BotsController>("ArtilleryZonesController", out int offArtillery, errors)
+                & Il2CppLookup.TryGetFieldOffset<BotsController>("AICoreController", out int offAiCore, errors)
+                & Il2CppLookup.TryGetFieldOffset<BotsController>("BotSmokesVisionSystem", out int offSmokes, errors)
+                & Il2CppLookup.TryGetFieldOffset<BotsController>("AiTaskManager", out int offTaskMgr, errors)
+                & Il2CppLookup.TryGetFieldOffset<BotsController>("Bots", out int offBots, errors)
+                & Il2CppLookup.TryGetFieldOffset<BotsController>("EventsController", out int offEvents, errors);
+
+            bool methodsOk =
+                Il2CppLookup.TryGetDirectMethod(typeof(BotArtilleryZonesController), "ManualUpdate", Type.EmptyTypes, out IntPtr miArtillery, out IntPtr fnArtillery, errors)
+                & Il2CppLookup.TryGetDirectMethod(typeof(global::AICoreController), "Update", Type.EmptyTypes, out IntPtr miAiCore, out IntPtr fnAiCore, errors)
+                & Il2CppLookup.TryGetDirectMethod(typeof(BotsSmokesVisionSystem), "Update", Type.EmptyTypes, out IntPtr miSmokes, out IntPtr fnSmokes, errors)
+                & Il2CppLookup.TryGetDirectMethod(typeof(global::AITaskManager), "Update", Type.EmptyTypes, out IntPtr miTaskMgr, out IntPtr fnTaskMgr, errors)
+                & Il2CppLookup.TryGetDirectMethod(typeof(global::BotsList), "UpdateByUnity", Type.EmptyTypes, out IntPtr miBots, out IntPtr fnBots, errors)
+                & Il2CppLookup.TryGetDirectMethod(typeof(global::BotsEventsController), "ManualUpdate", Type.EmptyTypes, out IntPtr miEvents, out IntPtr fnEvents, errors);
+
+            _dispatchReady = fieldsOk && methodsOk;
+            if (_dispatchReady)
+            {
+                int* offs = stackalloc int[6] { offArtillery, offAiCore, offSmokes, offTaskMgr, offBots, offEvents };
+                nuint* fns = stackalloc nuint[6] { (nuint)fnArtillery, (nuint)fnAiCore, (nuint)fnSmokes, (nuint)fnTaskMgr, (nuint)fnBots, (nuint)fnEvents };
+                nuint* mis = stackalloc nuint[6] { (nuint)miArtillery, (nuint)miAiCore, (nuint)miSmokes, (nuint)miTaskMgr, (nuint)miBots, (nuint)miEvents };
+                _updateInstalled = NativeSimd.perfopt_bots_ctrl_update_hook_install(
+                    (nuint)fnUpdateByUnity, offs, fns, mis) != 0;
+                if (_updateInstalled)
+                {
+                    _updateMethod = updMethod;
+                }
+                else
+                {
+                    errors.Add("BotsController.UpdateByUnity 15B prologue x64 signature mismatch");
+                }
+            }
+        }
+
+        bool hosTargetOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(global::BotGroupHostility),
+            "UpdateHostilityStatusForAllPlayers",
+            Type.EmptyTypes,
+            "BotGroupHostility.UpdateHostilityStatusForAllPlayers",
+            out MethodBase hosMethod,
+            out _,
+            out IntPtr fnHostility,
+            out _hostilityYielded,
+            out _,
+            errors);
+
+        if (!_hostilityYielded && hosTargetOk && fnHostility != IntPtr.Zero)
+        {
+            _worldStampOffsetsValid =
+                Il2CppLookup.TryGetFieldOffset<GameWorld>("RegisteredPlayers", out int offGwRegPlayers, errors)
+                & Il2CppLookup.TryGetFieldOffset<Il2CppSystem.Collections.Generic.List<IPlayer>>("_size", out int offListSize, errors)
+                & Il2CppLookup.TryGetFieldOffset<Il2CppSystem.Collections.Generic.List<IPlayer>>("_version", out int offListVersion, errors);
+
+            if (_worldStampOffsetsValid)
+            {
+                _hostilityInstalled = NativeSimd.perfopt_hostility_hook_install(
+                    (nuint)fnHostility, offGwRegPlayers, offListSize, offListVersion, cachedPtrOff) != 0;
+                if (!_hostilityInstalled)
+                {
+                    errors.Add("BotGroupHostility.UpdateHostilityStatusForAllPlayers 15B prologue x64 signature mismatch");
+                }
+                else
+                {
+                    _hostilityMethod = hosMethod;
+                    NativeSimd.perfopt_hostility_hook_set_stride(_hostilityStride);
+                    NativeSimd.perfopt_hostility_set_fallback_ms(_hostilityFallbackMs);
+                    ConfigureHostilityP3(fnHostility);
+                }
+            }
+        }
+
+        _enabled = _enabled && (_updateInstalled || _hostilityInstalled);
         ApplyEnableFlags(PerfOptFrameDriver.IsInRaid);
         TryRegisterCodeCavesWithTelemetry();
 
@@ -247,9 +316,9 @@ internal static unsafe class BotsControllerOpt
         if (IsHealthy)
         {
             nuint updSite = 0, hosSite = 0;
-            NativeSimd.perfopt_bots_ctrl_update_hook_get_stats(null, null, &updSite);
-            NativeSimd.perfopt_hostility_hook_get_stats(null, null, &hosSite);
-            Plugin.Log?.LogInfo($"[BotsControllerOpt] Installed zero-CLR native 15B hooks (UpdateByUnity=0x{updSite:X}, Hostility=0x{hosSite:X}, Stride={_hostilityStride}, DeLinq={_delinqInstalled}, EventMask=0x{_eventMask:X}, FallbackMs={_hostilityFallbackMs}, Enabled={initialEnabled}).");
+            if (_updateInstalled) NativeSimd.perfopt_bots_ctrl_update_hook_get_stats(null, null, &updSite);
+            if (_hostilityInstalled) NativeSimd.perfopt_hostility_hook_get_stats(null, null, &hosSite);
+            Plugin.Log?.LogInfo($"[BotsControllerOpt] Installed zero-CLR native 15B hooks (UpdateByUnity=0x{updSite:X}, Hostility=0x{hosSite:X}, Stride={_hostilityStride}, DeLinq={_delinqInstalled}, EventMask=0x{_eventMask:X}, FallbackMs={_hostilityFallbackMs}, Enabled={_enabled}).");
         }
         else
         {
@@ -259,7 +328,54 @@ internal static unsafe class BotsControllerOpt
 
     internal static void SetRaidActive(bool inRaid)
     {
-        if (!inRaid && _hostilityInstalled)
+        if (inRaid)
+        {
+            if (_updateInstalled && !_updateLateYielded && _updateMethod != null
+                && Il2CppLookup.IsHarmonyPatched(_updateMethod, out string updOwners))
+            {
+                _updateLateYielded = true;
+                _updateYielded = true;
+                NativeSimd.perfopt_bots_ctrl_update_hook_set_enabled(0);
+                Il2CppLookup.RecordYieldedSubHook("BotsController.UpdateByUnity", $"late:{updOwners}");
+            }
+
+            if (_hostilityInstalled && !_hostilityLateYielded)
+            {
+                string lateLabel = null;
+                string lateOwners = null;
+                if (_hostilityMethod != null && Il2CppLookup.IsHarmonyPatched(_hostilityMethod, out string hOwn))
+                {
+                    lateLabel = "BotGroupHostility.UpdateHostilityStatusForAllPlayers";
+                    lateOwners = hOwn;
+                }
+                else if (_addEnemyMethod != null && Il2CppLookup.IsHarmonyPatched(_addEnemyMethod, out string addOwn))
+                {
+                    lateLabel = "BotGroupHostility.AddEnemyAction";
+                    lateOwners = addOwn;
+                }
+                else if (_remEnemyMethod != null && Il2CppLookup.IsHarmonyPatched(_remEnemyMethod, out string remOwn))
+                {
+                    lateLabel = "BotGroupHostility.RemoveEnemyAction";
+                    lateOwners = remOwn;
+                }
+                else if (_neutralsMethod != null && Il2CppLookup.IsHarmonyPatched(_neutralsMethod, out string neuOwn))
+                {
+                    lateLabel = "BotGroupHostility.NeutralsToAdd";
+                    lateOwners = neuOwn;
+                }
+
+                if (lateLabel != null)
+                {
+                    _hostilityLateYielded = true;
+                    _hostilityYielded = true;
+                    NativeSimd.perfopt_hostility_hook_set_enabled(0);
+                    NativeSimd.perfopt_hostility_p3_set_enabled(0, 0);
+                    NativeSimd.perfopt_hostility_hook_reset_cache();
+                    Il2CppLookup.RecordYieldedSubHook(lateLabel, $"late:{lateOwners}");
+                }
+            }
+        }
+        else if (_hostilityInstalled)
         {
             NativeSimd.perfopt_hostility_hook_reset_cache();
         }
@@ -361,50 +477,59 @@ internal static unsafe class BotsControllerOpt
         }
 
         IntPtr fnAddEnemy = IntPtr.Zero;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "AddEnemyAction", null, out string addEnemyOwners))
-        {
-            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.AddEnemyAction", addEnemyOwners);
-        }
-        else
-        {
-            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "AddEnemyAction", out _, out fnAddEnemy, null);
-        }
+        Il2CppLookup.TryResolveUniquePrologueTargetByName(
+            typeof(global::BotGroupHostility),
+            "AddEnemyAction",
+            "BotGroupHostility.AddEnemyAction",
+            out MethodBase addEnemyMethod,
+            out _,
+            out fnAddEnemy,
+            out _,
+            out _,
+            null);
 
         IntPtr fnRemEnemy = IntPtr.Zero;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "RemoveEnemyAction", null, out string remEnemyOwners))
-        {
-            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.RemoveEnemyAction", remEnemyOwners);
-        }
-        else
-        {
-            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "RemoveEnemyAction", out _, out fnRemEnemy, null);
-        }
+        Il2CppLookup.TryResolveUniquePrologueTargetByName(
+            typeof(global::BotGroupHostility),
+            "RemoveEnemyAction",
+            "BotGroupHostility.RemoveEnemyAction",
+            out MethodBase remEnemyMethod,
+            out _,
+            out fnRemEnemy,
+            out _,
+            out _,
+            null);
 
         IntPtr fnNeutrals = IntPtr.Zero;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "NeutralsToAdd", null, out string neutralsOwners))
-        {
-            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.NeutralsToAdd", neutralsOwners);
-        }
-        else
-        {
-            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "NeutralsToAdd", out _, out fnNeutrals, null);
-        }
+        Il2CppLookup.TryResolveUniquePrologueTargetByName(
+            typeof(global::BotGroupHostility),
+            "NeutralsToAdd",
+            "BotGroupHostility.NeutralsToAdd",
+            out MethodBase neutralsMethod,
+            out _,
+            out fnNeutrals,
+            out _,
+            out _,
+            null);
 
         _eventMask = NativeSimd.perfopt_hostility_event_hooks_install((nuint)fnAddEnemy, (nuint)fnRemEnemy, (nuint)fnNeutrals);
+        _addEnemyMethod = (_eventMask & 1) != 0 ? addEnemyMethod : null;
+        _remEnemyMethod = (_eventMask & 2) != 0 ? remEnemyMethod : null;
+        _neutralsMethod = (_eventMask & 4) != 0 ? neutralsMethod : null;
     }
 
     private static void ApplyEnableFlags(bool inRaid)
     {
-        int active = (EffectiveEnabled && inRaid) ? 1 : 0;
-        if (_updateInstalled) NativeSimd.perfopt_bots_ctrl_update_hook_set_enabled(active);
-        if (_hostilityInstalled) NativeSimd.perfopt_hostility_hook_set_enabled(active);
+        bool active = EffectiveEnabled && inRaid;
+        if (_updateInstalled) NativeSimd.perfopt_bots_ctrl_update_hook_set_enabled((active && !_updateLateYielded) ? 1 : 0);
+        if (_hostilityInstalled) NativeSimd.perfopt_hostility_hook_set_enabled((active && !_hostilityLateYielded) ? 1 : 0);
         ApplyP3Flags(inRaid);
     }
 
     private static void ApplyP3Flags(bool inRaid)
     {
         if (!_hostilityInstalled) return;
-        bool active = EffectiveEnabled && inRaid;
+        bool active = EffectiveEnabled && inRaid && !_hostilityLateYielded;
         NativeSimd.perfopt_hostility_p3_set_enabled(
             (active && _delinqEnabled) ? 1 : 0,
             (active && _dirtyGateEnabled) ? 1 : 0);
@@ -417,18 +542,34 @@ internal static unsafe class BotsControllerOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         _enabled = false;
         if (_hostilityInstalled)
         {
-            NativeSimd.perfopt_hostility_p3_uninstall();
-            NativeSimd.perfopt_hostility_hook_uninstall();
+            if (_hostilityLateYielded)
+            {
+                NativeSimd.perfopt_hostility_hook_set_enabled(0);
+                NativeSimd.perfopt_hostility_p3_set_enabled(0, 0);
+            }
+            else
+            {
+                NativeSimd.perfopt_hostility_p3_uninstall();
+                NativeSimd.perfopt_hostility_hook_uninstall();
+            }
             _hostilityInstalled = false;
             _delinqInstalled = false;
             _eventMask = 0;
         }
         if (_updateInstalled)
         {
-            NativeSimd.perfopt_bots_ctrl_update_hook_uninstall();
+            if (_updateLateYielded)
+            {
+                NativeSimd.perfopt_bots_ctrl_update_hook_set_enabled(0);
+            }
+            else
+            {
+                NativeSimd.perfopt_bots_ctrl_update_hook_uninstall();
+            }
             _updateInstalled = false;
         }
         PatchHelper.SafeDisable(ref _enemiesRemovePatch);
@@ -442,17 +583,20 @@ internal static unsafe class BotsControllerOpt
         NativeHookHelper.TryRegisterCave(ref _hostilityCaveRegistered, _hostilityInstalled, "BotGroupHostilityNativeStub", NativeSimd.perfopt_hostility_hook_get_cave);
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
         public string Id => "bots_controller_opt";
         public bool Enabled { get => BotsControllerOpt.Enabled; set => BotsControllerOpt.Enabled = value; }
         public bool IsHealthy => BotsControllerOpt.IsHealthy;
         public string HealthDetail => BotsControllerOpt.HealthDetail;
         public int ActiveNativeHookCount =>
-            (_updateInstalled ? 1 : 0) + (_hostilityInstalled ? 1 : 0) + (_delinqInstalled ? 1 : 0)
-            + System.Numerics.BitOperations.PopCount((uint)_eventMask);
+            (_updateInstalled && !_updateLateYielded ? 1 : 0)
+            + ((_hostilityInstalled && !_hostilityLateYielded)
+                ? (1 + (_delinqInstalled ? 1 : 0) + System.Numerics.BitOperations.PopCount((uint)_eventMask))
+                : 0);
         public void SetRaidActive(bool inRaid) => BotsControllerOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => BotsControllerOpt.TryRegisterCodeCavesWithTelemetry();
+        public void InstallDeferredNativeHooks() => BotsControllerOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() => ResetState();
         public void Shutdown() => BotsControllerOpt.Shutdown();

@@ -15,11 +15,15 @@ internal static unsafe partial class BotLateTickNativeOpt
     public static bool LimitMotionInstalled => _limitMotionInstalled && NativeSimd.perfopt_limit_motion_is_installed() != 0;
     public static bool ArmsLateInstalled => _armsLateInstalled && NativeSimd.perfopt_arms_late_hook_is_installed() != 0;
     public static bool AnyHookInstalled => WovInstalled || TrigInstalled || MotionInstalled || VPassInstalled || IkBatchInstalled || FbbikInstalled || LimitMotionInstalled || ArmsLateInstalled;
-    public static bool IsHealthy => WovInstalled && TrigInstalled && MotionInstalled
-        && (VPassInstalled || _vpassYielded)
-        && (IkBatchInstalled || _ikBatchYielded)
-        && (FbbikInstalled || _fbbikYielded)
-        && LimitMotionInstalled && ArmsLateInstalled;
+    public static bool IsHealthy => _deferPending
+        || ((WovInstalled || _wovYielded)
+            && (TrigInstalled || _trigYielded)
+            && (MotionInstalled || _motionYielded)
+            && (VPassInstalled || _vpassYielded)
+            && (IkBatchInstalled || _ikBatchYielded)
+            && (FbbikInstalled || _fbbikYielded)
+            && (LimitMotionInstalled || _limitMotionYielded)
+            && (ArmsLateInstalled || _armsLateYielded));
     public static string HealthDetail => _healthDetail;
 
     public static bool Enabled
@@ -34,22 +38,23 @@ internal static unsafe partial class BotLateTickNativeOpt
 
     public static bool TriggerBudgetEnabled
     {
-        get => TrigInstalled && _userEnabled && !_presetBypass && _trigUserEnabled;
+        get => TrigInstalled && !_trigLateYielded && _userEnabled && !_presetBypass && _trigUserEnabled;
         set
         {
             _trigUserEnabled = value;
             if (_trigInstalled)
             {
-                NativeSimd.perfopt_trig_budget_hook_set_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_trig_budget_hook_set_enabled((value && !_trigLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
 
     public static bool TrigLocalHalfRate
     {
-        get => _trigInstalled && NativeSimd.perfopt_trig_budget_hook_get_local_half_rate() != 0;
+        get => _trigInstalled ? NativeSimd.perfopt_trig_budget_hook_get_local_half_rate() != 0 : _trigLocalHalfRate;
         set
         {
+            _trigLocalHalfRate = value;
             if (_trigInstalled) NativeSimd.perfopt_trig_budget_hook_set_local_half_rate(value ? 1 : 0);
         }
     }
@@ -113,26 +118,26 @@ internal static unsafe partial class BotLateTickNativeOpt
 
     public static bool IkBatchBudgetEnabled
     {
-        get => IkBatchInstalled && _userEnabled && !_presetBypass && _ikBatchUserEnabled;
+        get => IkBatchInstalled && !_ikBatchLateYielded && _userEnabled && !_presetBypass && _ikBatchUserEnabled;
         set
         {
             _ikBatchUserEnabled = value;
             if (_ikBatchInstalled)
             {
-                NativeSimd.perfopt_ik_batch_hook_set_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_ik_batch_hook_set_enabled((value && !_ikBatchLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
 
     public static bool FbbikBudgetEnabled
     {
-        get => FbbikInstalled && _userEnabled && !_presetBypass && _fbbikUserEnabled;
+        get => FbbikInstalled && !_fbbikLateYielded && _userEnabled && !_presetBypass && _fbbikUserEnabled;
         set
         {
             _fbbikUserEnabled = value;
             if (_fbbikInstalled)
             {
-                NativeSimd.perfopt_fbbik_hook_set_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_fbbik_hook_set_enabled((value && !_fbbikLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
@@ -152,44 +157,46 @@ internal static unsafe partial class BotLateTickNativeOpt
 
     public static bool MotionSkipCombat
     {
-        get => _motionInstalled && NativeSimd.perfopt_motion_hook_get_skip_combat() != 0;
+        get => _motionInstalled ? NativeSimd.perfopt_motion_hook_get_skip_combat() != 0 : _motionSkipCombat;
         set
         {
+            _motionSkipCombat = value;
             if (_motionInstalled) NativeSimd.perfopt_motion_hook_set_skip_combat(value ? 1 : 0);
         }
     }
 
     public static bool VisualPassBudgetEnabled
     {
-        get => VPassInstalled && _userEnabled && !_presetBypass && _vpassUserEnabled;
+        get => VPassInstalled && !_vpassLateYielded && _userEnabled && !_presetBypass && _vpassUserEnabled;
         set
         {
             _vpassUserEnabled = value;
             if (_vpassInstalled)
             {
-                NativeSimd.perfopt_vpass_hook_set_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_vpass_hook_set_enabled((value && !_vpassLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
 
     public static bool StrideVisibleWov
     {
-        get => _wovInstalled && NativeSimd.perfopt_wov_hook_get_stride_visible() != 0;
+        get => _wovInstalled ? NativeSimd.perfopt_wov_hook_get_stride_visible() != 0 : _strideVisibleWov;
         set
         {
+            _strideVisibleWov = value;
             if (_wovInstalled) NativeSimd.perfopt_wov_hook_set_stride_visible(value ? 1 : 0);
         }
     }
 
     public static bool LimitMotionBudgetEnabled
     {
-        get => LimitMotionInstalled && _userEnabled && !_presetBypass && _limitMotionUserEnabled;
+        get => LimitMotionInstalled && !_limitMotionLateYielded && _userEnabled && !_presetBypass && _limitMotionUserEnabled;
         set
         {
             _limitMotionUserEnabled = value;
             if (_limitMotionInstalled)
             {
-                NativeSimd.perfopt_set_limit_motion_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_set_limit_motion_enabled((value && !_limitMotionLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
@@ -204,9 +211,10 @@ internal static unsafe partial class BotLateTickNativeOpt
 
     public static bool SkipCombatWeaponOverlap
     {
-        get => _wovInstalled && NativeSimd.perfopt_wov_hook_get_skip_combat() != 0;
+        get => _wovInstalled ? NativeSimd.perfopt_wov_hook_get_skip_combat() != 0 : _skipCombatWov;
         set
         {
+            _skipCombatWov = value;
             if (_wovInstalled) NativeSimd.perfopt_wov_hook_set_skip_combat(value ? 1 : 0);
         }
     }
@@ -268,18 +276,22 @@ internal static unsafe partial class BotLateTickNativeOpt
     public static bool BoundedCombatCadence
     {
         get => NativeSimd.perfopt_bot_late_get_bounded_combat() != 0;
-        set => NativeSimd.perfopt_bot_late_set_bounded_combat(value ? 1 : 0);
+        set
+        {
+            _boundedCombatCadence = value;
+            NativeSimd.perfopt_bot_late_set_bounded_combat(value ? 1 : 0);
+        }
     }
 
     public static bool ArmsLateBudgetEnabled
     {
-        get => ArmsLateInstalled && _userEnabled && !_presetBypass && _armsLateUserEnabled;
+        get => ArmsLateInstalled && !_armsLateLateYielded && _userEnabled && !_presetBypass && _armsLateUserEnabled;
         set
         {
             _armsLateUserEnabled = value;
             if (_armsLateInstalled)
             {
-                NativeSimd.perfopt_arms_late_hook_set_enabled((value && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+                NativeSimd.perfopt_arms_late_hook_set_enabled((value && !_armsLateLateYielded && _userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
             }
         }
     }
@@ -304,18 +316,24 @@ internal static unsafe partial class BotLateTickNativeOpt
         NativeHookHelper.TryRegisterCave(ref _armsLateCaveRegistered, _armsLateInstalled, "ArmsLateBudgetStub", NativeSimd.perfopt_arms_late_hook_get_cave);
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
         public string Id => "bot_late_tick";
         public bool Enabled { get => BotLateTickNativeOpt.Enabled; set => BotLateTickNativeOpt.Enabled = value; }
         public bool IsHealthy => BotLateTickNativeOpt.IsHealthy;
         public string HealthDetail => BotLateTickNativeOpt.HealthDetail;
         public int ActiveNativeHookCount =>
-            (WovInstalled ? 1 : 0) + (TrigInstalled ? 1 : 0) + (MotionInstalled ? 1 : 0)
-            + (VPassInstalled ? 1 : 0) + (IkBatchInstalled ? 1 : 0) + (FbbikInstalled ? 1 : 0)
-            + (LimitMotionInstalled ? 1 : 0) + (ArmsLateInstalled ? 1 : 0);
+            (WovInstalled ? 1 : 0)
+            + (TrigInstalled && !_trigLateYielded ? 1 : 0)
+            + (MotionInstalled ? 1 : 0)
+            + (VPassInstalled && !_vpassLateYielded ? 1 : 0)
+            + (IkBatchInstalled && !_ikBatchLateYielded ? 1 : 0)
+            + (FbbikInstalled && !_fbbikLateYielded ? 1 : 0)
+            + (LimitMotionInstalled && !_limitMotionLateYielded ? 1 : 0)
+            + (ArmsLateInstalled && !_armsLateLateYielded ? 1 : 0);
         public void SetRaidActive(bool inRaid) => BotLateTickNativeOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => BotLateTickNativeOpt.TryRegisterCodeCavesWithTelemetry();
+        public void InstallDeferredNativeHooks() => BotLateTickNativeOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() => BotLateTickNativeOpt.OnRaidExit();
         public void Shutdown() => BotLateTickNativeOpt.Shutdown();

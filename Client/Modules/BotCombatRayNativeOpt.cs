@@ -24,12 +24,14 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     private bool _manualAuxYielded;
     private bool _shootCaveRegistered;
     private bool _manualCaveRegistered;
+    private System.Reflection.MethodBase _shootMethod;
+    private System.Reflection.MethodBase _manualMethod;
 
     public static BotCombatRayNativeOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
 
     public override string Id => "bot_combat_ray_native";
-    public override int ActiveNativeHookCount => (Installed ? 1 : 0) + (_shootAuxInstalled ? 1 : 0) + (_manualAuxInstalled ? 1 : 0);
+    public override int ActiveNativeHookCount => IsLateYielded ? 0 : ((Installed ? 1 : 0) + (_shootAuxInstalled ? 1 : 0) + (_manualAuxInstalled ? 1 : 0));
     protected override string EnabledMutatorKey => "perfopt:BotCombatRayNative.Enabled";
     protected override NativeHookActivationMode ActivationMode => NativeHookActivationMode.RaidScoped;
     protected override string CaveName => "CheckFriendlyFireCacheStub";
@@ -49,10 +51,26 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     }
     protected override void ResetNativeCache() => NativeSimd.perfopt_ff_cache_reset();
 
+    protected override bool CheckLateHarmonyYield()
+    {
+        if (base.CheckLateHarmonyYield()) return true;
+        if (_shootAuxInstalled && _shootMethod != null && Il2CppLookup.IsHarmonyPatched(_shootMethod, out string shootOwners))
+        {
+            ForceLateYield("ShootData.Shoot", shootOwners);
+            return true;
+        }
+        if (_manualAuxInstalled && _manualMethod != null && Il2CppLookup.IsHarmonyPatched(_manualMethod, out string manualOwners))
+        {
+            ForceLateYield("ShootData.ManualUpdate", manualOwners);
+            return true;
+        }
+        return false;
+    }
+
     public override void SetRaidActive(bool inRaid)
     {
         base.SetRaidActive(inRaid);
-        if (inRaid && IsLocallyInstalled && _muzzleGuardReady)
+        if (inRaid && !IsLateYielded && IsLocallyInstalled && _muzzleGuardReady)
         {
             NativeSimd.perfopt_ff_hook_set_wall_mask(ResolveWallLosMask());
         }
@@ -112,21 +130,31 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
         _manualAuxInstalled = false;
         _shootAuxYielded = false;
         _manualAuxYielded = false;
+        _shootMethod = null;
+        _manualMethod = null;
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
 
-        if (Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.CheckFriendlyFire), new[] { typeof(Vector3), typeof(Vector3) }, out string ffOwners))
-        {
-            YieldInstall("ShootData.CheckFriendlyFire", ffOwners);
-            return;
-        }
-
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool ffOk = Il2CppLookup.TryGetDirectMethod(
+        bool ffOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(global::ShootData),
             nameof(global::ShootData.CheckFriendlyFire),
             new[] { typeof(Vector3), typeof(Vector3) },
+            "ShootData.CheckFriendlyFire",
+            out System.Reflection.MethodBase ffMethod,
             out _,
             out IntPtr ffPtr,
+            out bool ffYielded,
+            out string ffReason,
             errors);
+
+        if (ffYielded)
+        {
+            YieldInstall("ShootData.CheckFriendlyFire", ffReason);
+            return;
+        }
 
         if (!ffOk || ffPtr == IntPtr.Zero)
         {
@@ -186,33 +214,36 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
             & Il2CppLookup.TryGetDirectMethod(typeof(Physics), nameof(Physics.Linecast), new[] { typeof(Vector3), typeof(Vector3), typeof(int), typeof(QueryTriggerInteraction) }, out IntPtr lcMi, out IntPtr lcFn, guardErrors)
             & Il2CppLookup.TryGetDirectMethod(typeof(global::ShootData), nameof(global::ShootData.EndShoot), Type.EmptyTypes, out IntPtr endShootMi, out IntPtr endShootFn, guardErrors);
 
-        bool shootPatched = Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.Shoot), Type.EmptyTypes, out string shootOwners);
-        bool manualPatched = Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.ManualUpdate), Type.EmptyTypes, out string manualOwners);
-
-        IntPtr shootPtr = IntPtr.Zero;
-        bool shootAuxOk = false;
-        if (shootPatched)
+        bool shootAuxOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(global::ShootData),
+            nameof(global::ShootData.Shoot),
+            Type.EmptyTypes,
+            "ShootData.Shoot",
+            out System.Reflection.MethodBase shootMethod,
+            out _,
+            out IntPtr shootPtr,
+            out bool shootYielded,
+            out _,
+            guardErrors);
+        if (shootYielded)
         {
             _shootAuxYielded = true;
-            Il2CppLookup.RecordYieldedSubHook("ShootData.Shoot", shootOwners);
-        }
-        else
-        {
-            shootAuxOk = Il2CppLookup.TryGetDirectMethod(
-                typeof(global::ShootData), nameof(global::ShootData.Shoot), Type.EmptyTypes, out _, out shootPtr, guardErrors);
         }
 
-        IntPtr manualPtr = IntPtr.Zero;
-        bool manualAuxOk = false;
-        if (manualPatched)
+        bool manualAuxOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(global::ShootData),
+            nameof(global::ShootData.ManualUpdate),
+            Type.EmptyTypes,
+            "ShootData.ManualUpdate",
+            out System.Reflection.MethodBase manualMethod,
+            out _,
+            out IntPtr manualPtr,
+            out bool manualYielded,
+            out _,
+            guardErrors);
+        if (manualYielded)
         {
             _manualAuxYielded = true;
-            Il2CppLookup.RecordYieldedSubHook("ShootData.ManualUpdate", manualOwners);
-        }
-        else
-        {
-            manualAuxOk = Il2CppLookup.TryGetDirectMethod(
-                typeof(global::ShootData), nameof(global::ShootData.ManualUpdate), Type.EmptyTypes, out _, out manualPtr, guardErrors);
         }
 
         bool muzzleGuardOk =
@@ -228,8 +259,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
         int cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
 
         bool ok = NativeSimd.perfopt_ff_hook_install((nuint)ffPtr) != 0;
-        CompleteInstall(
-            initialEnabled,
+        if (CompleteInstall(
+            UserEnabled,
             ok,
             $"CheckFriendlyFire 15B prologue x64 signature mismatch at 0x{ffPtr:X}",
             applyInitialParams: () =>
@@ -304,6 +335,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
                     {
                         _shootAuxInstalled = reqShoot != 0;
                         _manualAuxInstalled = reqManual != 0;
+                        if (_shootAuxInstalled) _shootMethod = shootMethod;
+                        if (_manualAuxInstalled) _manualMethod = manualMethod;
                         RegisterCodeCaves();
                     }
                 }
@@ -311,12 +344,15 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[BotCombatRayNativeOpt] Installed native x64 CheckFriendlyFire cache at 0x{site:X} (MaxAge={_maxAgeFrames}f, Clear0Frame=True, PreSync={(syncOk && syncFn != IntPtr.Zero)}, MuzzleGuard={_muzzleGuardReady}, AuxShoot={(_shootAuxInstalled ? "ok" : (_shootAuxYielded ? "yielded" : "off"))}, AuxManual={(_manualAuxInstalled ? "ok" : (_manualAuxYielded ? "yielded" : "off"))}, Enabled={initialEnabled}).");
+                Plugin.Log?.LogInfo($"[BotCombatRayNativeOpt] Installed native x64 CheckFriendlyFire cache at 0x{site:X} (MaxAge={_maxAgeFrames}f, Clear0Frame=True, PreSync={(syncOk && syncFn != IntPtr.Zero)}, MuzzleGuard={_muzzleGuardReady}, AuxShoot={(_shootAuxInstalled ? "ok" : (_shootAuxYielded ? "yielded" : "off"))}, AuxManual={(_manualAuxInstalled ? "ok" : (_manualAuxYielded ? "yielded" : "off"))}, Enabled={UserEnabled}).");
                 if ((!_muzzleGuardReady || (!_auxHooksInstalled && (!_shootAuxYielded || !_manualAuxYielded))) && guardErrors.Count > 0)
                 {
                     Plugin.Log?.LogWarning($"[BotCombatRayNativeOpt] Guard fallback detail: {string.Join("; ", guardErrors)}");
                 }
-            });
+            }))
+        {
+            BindPrologueLateGuard(ffMethod, "ShootData.CheckFriendlyFire");
+        }
     }
 
     protected override void RegisterExtraMutators(PerfOptMutatorTable mutators)

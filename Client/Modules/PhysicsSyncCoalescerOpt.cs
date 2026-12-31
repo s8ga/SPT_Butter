@@ -33,12 +33,14 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     private const uint ArmsScanLen = 0x160u;
 
+    private static bool _deferPending;
     private static bool _userEnabled = true;
     private static bool _elideAiArmsEnabled;
     private static int _localArmsSyncStride = 0;
     private static bool _raidActive;
     private static bool _shuttingDown;
     private static bool _armsSyncInstalled;
+    private static bool _armsSyncYielded;
     private static bool _armsSyncCaveRegistered;
     private static bool _loopInjected;
     private static bool _inOwnSetPlayerLoop;
@@ -51,6 +53,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
     private static bool _savedAutoSync = true;
     private static bool _isHealthy;
     private static string _healthDetail = "uninitialized";
+    private static readonly List<string> _t0Errors = new(4);
 
     private static PlayerLoopSystem _origPlayerLoop;
     private static bool _hasOrigLoop;
@@ -103,25 +106,62 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         }
     }
 
-    public static bool IsHealthy => _isHealthy;
+    public static bool IsHealthy => _deferPending || _isHealthy;
     public static string HealthDetail => _healthDetail;
 
     public static void Initialize(bool initialEnabled, bool initialElideAiArms, int initialLocalArmsSyncStride = 0)
     {
+        _armsSyncInstalled = false;
+        _armsSyncYielded = false;
         _userEnabled = initialEnabled;
         _elideAiArmsEnabled = initialElideAiArms;
         _localArmsSyncStride = Math.Clamp(initialLocalArmsSyncStride, 0, 8);
         _shuttingDown = false;
+        _t0Errors.Clear();
 
-        var errors = new List<string>();
+        // Inject single 50 Hz EarlyUpdate post-FixedUpdate boundary + idempotent PlayerLoop.SetPlayerLoop guard.
+        TryInjectPlayerLoop(_t0Errors);
+        if (!PatchHelper.TryEnable(ref _setPlayerLoopPatch, "phys_sync_coalescer", out string loopPatchErr))
+        {
+            _t0Errors.Add($"SetPlayerLoopPatch: {loopPatchErr}");
+        }
 
-        // 1) Native dual-callsite ArmsLateUpdate -> PhysicsExtensions.Simulation.SyncTransforms (0x1D02F20)
-        bool armsOk = Il2CppLookup.TryGetDirectMethod(
+        // 0-frame ballistics hitbox guard patches.
+        if (!PatchHelper.TryEnable(ref _shootShotPatch, "phys_sync_coalescer", out string shotErr))
+        {
+            _t0Errors.Add($"ShootShotPatch: {shotErr}");
+        }
+        if (!PatchHelper.TryEnable(ref _shootParamsPatch, "phys_sync_coalescer", out string paramsErr))
+        {
+            _t0Errors.Add($"ShootParamsPatch: {paramsErr}");
+        }
+
+        _isHealthy = _loopInjected;
+        _deferPending = true;
+        _healthDetail = "deferred_post_chainloader";
+        ApplyRuntimeState();
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
+
+        var errors = new List<string>(_t0Errors);
+
+        // Native dual-callsite ArmsLateUpdate -> PhysicsExtensions.Simulation.SyncTransforms (0x1D02F20)
+        bool armsOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(Player),
             nameof(Player.ArmsLateUpdate),
             new[] { typeof(float) },
+            "Player.ArmsLateUpdate(SyncTransforms)",
             out _,
             out IntPtr armsPtr,
+            out _armsSyncYielded,
+            out _,
             errors);
 
         bool simSyncOk = Il2CppLookup.TryGetDirectMethod(
@@ -132,7 +172,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             out IntPtr simSyncPtr,
             errors);
 
-        if (armsOk && simSyncOk && armsPtr != IntPtr.Zero && simSyncPtr != IntPtr.Zero)
+        if (!_armsSyncYielded && armsOk && simSyncOk && armsPtr != IntPtr.Zero && simSyncPtr != IntPtr.Zero)
         {
             _armsSyncInstalled = NativeSimd.perfopt_arms_sync_elide_install((nuint)armsPtr, ArmsScanLen, (nuint)simSyncPtr) != 0;
             if (!_armsSyncInstalled)
@@ -141,24 +181,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             }
         }
 
-        // 2) Inject single 50 Hz EarlyUpdate post-FixedUpdate boundary + idempotent PlayerLoop.SetPlayerLoop guard.
-        TryInjectPlayerLoop(errors);
-        if (!PatchHelper.TryEnable(ref _setPlayerLoopPatch, "phys_sync_coalescer", out string loopPatchErr))
-        {
-            errors.Add($"SetPlayerLoopPatch: {loopPatchErr}");
-        }
-
-        // 3) 0-frame ballistics hitbox guard patches.
-        if (!PatchHelper.TryEnable(ref _shootShotPatch, "phys_sync_coalescer", out string shotErr))
-        {
-            errors.Add($"ShootShotPatch: {shotErr}");
-        }
-        if (!PatchHelper.TryEnable(ref _shootParamsPatch, "phys_sync_coalescer", out string paramsErr))
-        {
-            errors.Add($"ShootParamsPatch: {paramsErr}");
-        }
-
-        _isHealthy = _armsSyncInstalled || _loopInjected;
+        _isHealthy = (_armsSyncInstalled || _armsSyncYielded) || _loopInjected;
         _healthDetail = errors.Count == 0 ? "ok" : string.Join("; ", errors);
         if (errors.Count > 0)
         {
@@ -166,6 +189,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         }
 
         ApplyRuntimeState();
+        TryRegisterCodeCavesWithTelemetry();
     }
 
     public static void SetRaidActive(bool active)
@@ -230,6 +254,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         _shuttingDown = true;
         _userEnabled = false;
         _elideAiArmsEnabled = false;
@@ -615,7 +640,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         }
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
         public string Id => "phys_sync_coalescer";
         public bool Enabled { get => PhysicsSyncCoalescerOpt.Enabled; set => PhysicsSyncCoalescerOpt.Enabled = value; }
@@ -624,6 +649,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         public int ActiveNativeHookCount => _armsSyncInstalled ? 1 : 0;
         public void SetRaidActive(bool inRaid) => PhysicsSyncCoalescerOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsSyncCoalescerOpt.TryRegisterCodeCavesWithTelemetry();
+        public void InstallDeferredNativeHooks() => PhysicsSyncCoalescerOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) => PhysicsSyncCoalescerOpt.OnRaidUpdate(frame);
         public void OnRaidExit() => PhysicsSyncCoalescerOpt.OnRaidExit();
         public void Shutdown() => PhysicsSyncCoalescerOpt.Shutdown();

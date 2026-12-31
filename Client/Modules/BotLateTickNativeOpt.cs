@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using EFT;
 using SPT_Butter.Core;
@@ -36,18 +37,41 @@ internal static unsafe partial class BotLateTickNativeOpt
     private const byte ModRmRaxFromRcxDisp8 = 0x41;
     private const byte RetNearOpcode = 0xC3;
 
+    private static bool _deferPending;
     private static bool _wovInstalled;
     private static bool _trigInstalled;
     private static bool _motionInstalled;
     private static bool _vpassInstalled;
     private static bool _ikBatchInstalled;
     private static bool _fbbikInstalled;
+    private static bool _limitMotionInstalled;
+    private static bool _armsLateInstalled;
+    private static bool _wovYielded;
+    private static bool _trigYielded;
+    private static bool _motionYielded;
     private static bool _vpassYielded;
     private static bool _ikBatchYielded;
     private static bool _fbbikYielded;
-    private static bool _limitMotionInstalled;
-    private static bool _armsLateInstalled;
+    private static bool _limitMotionYielded;
+    private static bool _armsLateYielded;
+    private static bool _trigLateYielded;
+    private static bool _vpassLateYielded;
+    private static bool _ikBatchLateYielded;
+    private static bool _fbbikLateYielded;
+    private static bool _limitMotionLateYielded;
+    private static bool _armsLateLateYielded;
+    private static MethodBase _trigMethod;
+    private static MethodBase _vpassMethod;
+    private static MethodBase _ikBatchMethod;
+    private static MethodBase _fbbikMethod;
+    private static MethodBase _limitMotionMethod;
+    private static MethodBase _armsLateMethod;
     private static volatile bool _userEnabled;
+    private static volatile bool _skipCombatWov = true;
+    private static volatile bool _strideVisibleWov = true;
+    private static volatile bool _motionSkipCombat = true;
+    private static volatile bool _trigLocalHalfRate = true;
+    private static volatile bool _boundedCombatCadence = true;
     private static volatile bool _trigUserEnabled = true;
     private static volatile bool _motionUserEnabled = true;
     private static volatile bool _vpassUserEnabled = true;
@@ -94,24 +118,81 @@ internal static unsafe partial class BotLateTickNativeOpt
         bool boundedCombatCadence = true)
     {
         NativeSimd.perfopt_bot_late_clear_bots();
+        _wovInstalled = false;
+        _trigInstalled = false;
+        _motionInstalled = false;
+        _vpassInstalled = false;
+        _ikBatchInstalled = false;
+        _fbbikInstalled = false;
+        _limitMotionInstalled = false;
+        _armsLateInstalled = false;
+        _wovYielded = false;
+        _trigYielded = false;
+        _motionYielded = false;
+        _vpassYielded = false;
+        _ikBatchYielded = false;
+        _fbbikYielded = false;
+        _limitMotionYielded = false;
+        _armsLateYielded = false;
+        _trigLateYielded = false;
+        _vpassLateYielded = false;
+        _ikBatchLateYielded = false;
+        _fbbikLateYielded = false;
+        _limitMotionLateYielded = false;
+        _armsLateLateYielded = false;
+        _trigMethod = null;
+        _vpassMethod = null;
+        _ikBatchMethod = null;
+        _fbbikMethod = null;
+        _limitMotionMethod = null;
+        _armsLateMethod = null;
+
+        _userEnabled = initialEnabled;
+        _skipCombatWov = skipCombatWeaponOverlap;
+        _strideVisibleWov = strideVisibleWov;
+        _trigUserEnabled = trigBudgetEnabled;
+        _motionUserEnabled = motionBudgetEnabled;
+        _motionSkipCombat = motionSkipCombat;
+        _vpassUserEnabled = visualPassBudgetEnabled;
+        _ikBatchUserEnabled = ikBatchBudgetEnabled;
+        _fbbikUserEnabled = fbbikBudgetEnabled;
+        _trigLocalHalfRate = trigLocalHalfRate;
         _trigLocalStaticMaxAge = Math.Clamp(trigLocalStaticMaxAge, 0, 64);
         _trigAiStaticMaxAge = Math.Clamp(trigAiStaticMaxAge, 0, 120);
+        _limitMotionUserEnabled = limitMotionBudgetEnabled;
+        _armsLateUserEnabled = armsLateBudgetEnabled;
+        _boundedCombatCadence = boundedCombatCadence;
+
+        _deferPending = true;
+        _healthDetail = "deferred_post_chainloader";
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
 
         var errors = new List<string>();
 
-        // 1) FirearmController.ManualLateUpdate(float deltaTime) -> WeaponOverlapping vtable call
-        bool fcOk = Il2CppLookup.TryGetDirectMethod(
+        // 1) FirearmController.ManualLateUpdate(float deltaTime) -> WeaponOverlapping vtable call (mid-function)
+        bool fcOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(Player.FirearmController),
             nameof(Player.FirearmController.ManualLateUpdate),
             new[] { typeof(float) },
+            "FirearmController.ManualLateUpdate",
             out _,
             out IntPtr fcManualLatePtr,
+            out _wovYielded,
+            out _,
             errors);
 
         bool fcPlayerOk = Il2CppLookup.TryGetFieldOffset<Player.FirearmController>(
             "_player", out int offFcPlayer, errors);
 
-        if (fcOk && fcPlayerOk && fcManualLatePtr != IntPtr.Zero)
+        if (!_wovYielded && fcOk && fcPlayerOk && fcManualLatePtr != IntPtr.Zero)
         {
             _wovInstalled = NativeSimd.perfopt_wov_hook_install(
                 (nuint)fcManualLatePtr, WovScanStart, WovScanEnd, offFcPlayer) != 0;
@@ -122,18 +203,26 @@ internal static unsafe partial class BotLateTickNativeOpt
         }
 
         // 2) EFT.Player.UpdateTriggerColliderSearcher(float deltaTime, bool isCloseToCamera)
-        bool trigOk = Il2CppLookup.TryGetDirectMethod(
+        bool trigOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(Player),
             nameof(Player.UpdateTriggerColliderSearcher),
             new[] { typeof(float), typeof(bool) },
+            "Player.UpdateTriggerColliderSearcher",
+            out MethodBase trigMethod,
             out _,
             out IntPtr trigUpdatePtr,
+            out _trigYielded,
+            out _,
             errors);
 
-        if (trigOk && trigUpdatePtr != IntPtr.Zero)
+        if (!_trigYielded && trigOk && trigUpdatePtr != IntPtr.Zero)
         {
             _trigInstalled = NativeSimd.perfopt_trig_budget_hook_install((nuint)trigUpdatePtr) != 0;
-            if (!_trigInstalled)
+            if (_trigInstalled)
+            {
+                _trigMethod = trigMethod;
+            }
+            else
             {
                 errors.Add("TriggerSearcher prologue x64 signature mismatch in UpdateTriggerColliderSearcher");
             }
@@ -153,20 +242,23 @@ internal static unsafe partial class BotLateTickNativeOpt
             ApplyTrigAiStatic();
         }
 
-        // 3) EFT.Player.LateUpdate() -> MovementContext.DirectApplyMotion
-        bool lateOk = Il2CppLookup.TryGetDirectMethod(
+        // 3) EFT.Player.LateUpdate() -> MovementContext.DirectApplyMotion (mid-function)
+        bool lateOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(Player),
             nameof(Player.LateUpdate),
             Type.EmptyTypes,
+            "Player.LateUpdate",
             out _,
             out IntPtr playerLatePtr,
+            out _motionYielded,
+            out _,
             errors);
 
         bool mcPlayerOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_player", out int offMcPlayer, errors);
         bool mcMotOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_scheduledMotion", out int offMcMotion, errors);
         bool mcDtOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("_scheduledDeltaTime", out int offMcDt, errors);
 
-        if (lateOk && mcPlayerOk && mcMotOk && mcDtOk && playerLatePtr != IntPtr.Zero)
+        if (!_motionYielded && lateOk && mcPlayerOk && mcMotOk && mcDtOk && playerLatePtr != IntPtr.Zero)
         {
             _motionInstalled = NativeSimd.perfopt_motion_hook_install(
                 (nuint)playerLatePtr, MotionScanStart, MotionScanEnd, offMcPlayer, offMcMotion, offMcDt) != 0;
@@ -177,93 +269,94 @@ internal static unsafe partial class BotLateTickNativeOpt
         }
 
         // 4) EFT.Player.VisualPass() 18B prologue
-        _vpassYielded = false;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(Player), nameof(Player.VisualPass), Type.EmptyTypes, out string vpassOwners))
-        {
-            _vpassYielded = true;
-            Il2CppLookup.RecordYieldedSubHook("Player.VisualPass", vpassOwners);
-        }
-        else
-        {
-            bool vpassOk = Il2CppLookup.TryGetDirectMethod(
-                typeof(Player),
-                nameof(Player.VisualPass),
-                Type.EmptyTypes,
-                out _,
-                out IntPtr vpassPtr,
-                errors);
+        bool vpassOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(Player),
+            nameof(Player.VisualPass),
+            Type.EmptyTypes,
+            "Player.VisualPass",
+            out MethodBase vpassMethod,
+            out _,
+            out IntPtr vpassPtr,
+            out _vpassYielded,
+            out _,
+            errors);
 
-            if (vpassOk && vpassPtr != IntPtr.Zero)
+        if (!_vpassYielded && vpassOk && vpassPtr != IntPtr.Zero)
+        {
+            _vpassInstalled = NativeSimd.perfopt_vpass_hook_install((nuint)vpassPtr) != 0;
+            if (_vpassInstalled)
             {
-                _vpassInstalled = NativeSimd.perfopt_vpass_hook_install((nuint)vpassPtr) != 0;
-                if (!_vpassInstalled)
-                {
-                    errors.Add("VisualPass 18B prologue x64 signature mismatch in Player.VisualPass");
-                }
+                _vpassMethod = vpassMethod;
+            }
+            else
+            {
+                errors.Add("VisualPass 18B prologue x64 signature mismatch in Player.VisualPass");
             }
         }
 
         // 5) static EFT.Player.EnqueueLocalSceneIkPlayer(Player, float) 6B prologue
-        _ikBatchYielded = false;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(Player), nameof(Player.EnqueueLocalSceneIkPlayer), new[] { typeof(Player), typeof(float) }, out string ikOwners))
-        {
-            _ikBatchYielded = true;
-            Il2CppLookup.RecordYieldedSubHook("Player.EnqueueLocalSceneIkPlayer", ikOwners);
-        }
-        else
-        {
-            bool ikOk = Il2CppLookup.TryGetDirectMethod(
-                typeof(Player),
-                nameof(Player.EnqueueLocalSceneIkPlayer),
-                new[] { typeof(Player), typeof(float) },
-                out _,
-                out IntPtr ikEnqueuePtr,
-                errors);
+        bool ikOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(Player),
+            nameof(Player.EnqueueLocalSceneIkPlayer),
+            new[] { typeof(Player), typeof(float) },
+            "Player.EnqueueLocalSceneIkPlayer",
+            out MethodBase ikMethod,
+            out _,
+            out IntPtr ikEnqueuePtr,
+            out _ikBatchYielded,
+            out _,
+            errors);
 
-            if (ikOk && ikEnqueuePtr != IntPtr.Zero)
+        if (!_ikBatchYielded && ikOk && ikEnqueuePtr != IntPtr.Zero)
+        {
+            _ikBatchInstalled = NativeSimd.perfopt_ik_batch_hook_install((nuint)ikEnqueuePtr) != 0;
+            if (_ikBatchInstalled)
             {
-                _ikBatchInstalled = NativeSimd.perfopt_ik_batch_hook_install((nuint)ikEnqueuePtr) != 0;
-                if (!_ikBatchInstalled)
-                {
-                    errors.Add("EnqueueLocalSceneIkPlayer 6B prologue x64 signature mismatch");
-                }
+                _ikBatchMethod = ikMethod;
+            }
+            else
+            {
+                errors.Add("EnqueueLocalSceneIkPlayer 6B prologue x64 signature mismatch");
             }
         }
 
         // 6) instance EFT.Player.FBBIKUpdate(float) 13B prologue
-        _fbbikYielded = false;
-        if (Il2CppLookup.IsHarmonyPatched(typeof(Player), nameof(Player.FBBIKUpdate), new[] { typeof(float) }, out string fbbikOwners))
-        {
-            _fbbikYielded = true;
-            Il2CppLookup.RecordYieldedSubHook("Player.FBBIKUpdate", fbbikOwners);
-        }
-        else
-        {
-            bool fbbikOk = Il2CppLookup.TryGetDirectMethod(
-                typeof(Player),
-                nameof(Player.FBBIKUpdate),
-                new[] { typeof(float) },
-                out _,
-                out IntPtr fbbikPtr,
-                errors);
+        bool fbbikOk = Il2CppLookup.TryResolvePrologueTarget(
+            typeof(Player),
+            nameof(Player.FBBIKUpdate),
+            new[] { typeof(float) },
+            "Player.FBBIKUpdate",
+            out MethodBase fbbikMethod,
+            out _,
+            out IntPtr fbbikPtr,
+            out _fbbikYielded,
+            out _,
+            errors);
 
-            if (fbbikOk && fbbikPtr != IntPtr.Zero)
+        if (!_fbbikYielded && fbbikOk && fbbikPtr != IntPtr.Zero)
+        {
+            _fbbikInstalled = NativeSimd.perfopt_fbbik_hook_install((nuint)fbbikPtr) != 0;
+            if (_fbbikInstalled)
             {
-                _fbbikInstalled = NativeSimd.perfopt_fbbik_hook_install((nuint)fbbikPtr) != 0;
-                if (!_fbbikInstalled)
-                {
-                    errors.Add("FBBIKUpdate 13B prologue x64 signature mismatch");
-                }
+                _fbbikMethod = fbbikMethod;
+            }
+            else
+            {
+                errors.Add("FBBIKUpdate 13B prologue x64 signature mismatch");
             }
         }
 
         // 7) EFT.MovementContext.LimitMotionXZ(ref Vector3, float, float) 11B prologue AI strider
-        bool lmOk = Il2CppLookup.TryGetDirectMethod(
+        bool lmOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(MovementContext),
             nameof(MovementContext.LimitMotionXZ),
             new[] { typeof(Vector3).MakeByRefType(), typeof(float), typeof(float) },
+            "MovementContext.LimitMotionXZ",
+            out MethodBase limitMotionMethod,
             out _,
             out IntPtr limitMotionPtr,
+            out _limitMotionYielded,
+            out _,
             errors);
 
         bool pomOk = Il2CppLookup.TryGetFieldOffset<Player>(
@@ -271,7 +364,7 @@ internal static unsafe partial class BotLateTickNativeOpt
         bool proneOk = Il2CppLookup.TryGetFieldOffset<global::PlayerOverlapManager>(
             "_lastSetCollider", out int offOvmgrProneCollider, errors);
 
-        if (lmOk && mcPlayerOk && pomOk && proneOk && limitMotionPtr != IntPtr.Zero)
+        if (!_limitMotionYielded && lmOk && mcPlayerOk && pomOk && proneOk && limitMotionPtr != IntPtr.Zero)
         {
             nuint lmSite = 0;
             _limitMotionInstalled = NativeSimd.perfopt_install_limit_motion_hook(
@@ -282,25 +375,37 @@ internal static unsafe partial class BotLateTickNativeOpt
                 offOvmgrProneCollider,
                 &lmSite) != 0;
             _limitMotionSite = lmSite;
-            if (!_limitMotionInstalled)
+            if (_limitMotionInstalled)
+            {
+                _limitMotionMethod = limitMotionMethod;
+            }
+            else
             {
                 errors.Add("LimitMotionXZ 11B prologue/offset signature mismatch");
             }
         }
 
         // 8) EFT.Player.ArmsLateUpdate(float) 10B prologue AI strider
-        bool armsOk = Il2CppLookup.TryGetDirectMethod(
+        bool armsOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(Player),
             nameof(Player.ArmsLateUpdate),
             new[] { typeof(float) },
+            "Player.ArmsLateUpdate",
+            out MethodBase armsMethod,
             out _,
             out IntPtr armsLatePtr,
+            out _armsLateYielded,
+            out _,
             errors);
 
-        if (armsOk && armsLatePtr != IntPtr.Zero)
+        if (!_armsLateYielded && armsOk && armsLatePtr != IntPtr.Zero)
         {
             _armsLateInstalled = NativeSimd.perfopt_arms_late_hook_install((nuint)armsLatePtr) != 0;
-            if (!_armsLateInstalled)
+            if (_armsLateInstalled)
+            {
+                _armsLateMethod = armsMethod;
+            }
+            else
             {
                 errors.Add("ArmsLateUpdate 10B prologue x64 signature mismatch");
             }
@@ -308,28 +413,22 @@ internal static unsafe partial class BotLateTickNativeOpt
 
         if (_wovInstalled)
         {
-            NativeSimd.perfopt_wov_hook_set_skip_combat(skipCombatWeaponOverlap ? 1 : 0);
-            NativeSimd.perfopt_wov_hook_set_stride_visible(strideVisibleWov ? 1 : 0);
+            NativeSimd.perfopt_wov_hook_set_skip_combat(_skipCombatWov ? 1 : 0);
+            NativeSimd.perfopt_wov_hook_set_stride_visible(_strideVisibleWov ? 1 : 0);
         }
         if (_trigInstalled)
         {
-            NativeSimd.perfopt_trig_budget_hook_set_local_half_rate(trigLocalHalfRate ? 1 : 0);
+            NativeSimd.perfopt_trig_budget_hook_set_local_half_rate(_trigLocalHalfRate ? 1 : 0);
         }
         if (_motionInstalled)
         {
-            NativeSimd.perfopt_motion_hook_set_skip_combat(motionSkipCombat ? 1 : 0);
+            NativeSimd.perfopt_motion_hook_set_skip_combat(_motionSkipCombat ? 1 : 0);
         }
         bool sdShootingOk = Il2CppLookup.TryGetFieldOffset<global::ShootData>("Shooting", out int offSdShooting, null);
         NativeSimd.perfopt_bot_late_set_shoot_offset((sdShootingOk && offSdShooting > 0) ? offSdShooting : -1);
-        _trigUserEnabled = trigBudgetEnabled;
-        _motionUserEnabled = motionBudgetEnabled;
-        _vpassUserEnabled = visualPassBudgetEnabled;
-        _ikBatchUserEnabled = ikBatchBudgetEnabled;
-        _fbbikUserEnabled = fbbikBudgetEnabled;
-        _limitMotionUserEnabled = limitMotionBudgetEnabled;
-        _armsLateUserEnabled = armsLateBudgetEnabled;
-        NativeSimd.perfopt_bot_late_set_bounded_combat(boundedCombatCadence ? 1 : 0);
-        Enabled = initialEnabled && (_wovInstalled || _trigInstalled || _motionInstalled || _vpassInstalled || _ikBatchInstalled || _fbbikInstalled || _limitMotionInstalled || _armsLateInstalled);
+        NativeSimd.perfopt_bot_late_set_bounded_combat(_boundedCombatCadence ? 1 : 0);
+        _userEnabled = _userEnabled && AnyHookInstalled;
+        ApplySubHookEnableFlags(PerfOptFrameDriver.IsInRaid);
         TryRegisterCodeCavesWithTelemetry();
 
         _healthDetail = IsHealthy ? "ok" : string.Join("; ", errors);
@@ -342,7 +441,7 @@ internal static unsafe partial class BotLateTickNativeOpt
         GetArmsLateStats(out _, out _, out _, out nuint armsSite);
         if (IsHealthy)
         {
-            Plugin.Log?.LogInfo($"[BotLateTickNativeOpt] Installed native x64 hooks (WOV=0x{wovSite:X}, Trig=0x{trigSite:X} LocalHalf={trigLocalHalfRate} LocalStatic={(TrigLocalStaticReady ? TrigLocalStaticMaxAge.ToString() + "f" : "off")} AiStatic={(TrigLocalStaticReady ? TrigAiStaticMaxAge.ToString() + "f" : "off")} PlayerMc=+0x{_trigStaticPlayerMcOff:X}, Motion=0x{motionSite:X}, LimitMotion=0x{_limitMotionSite:X}, VPass=0x{vpassSite:X}, IkBatch=0x{ikSite:X}, Fbbik=0x{fbbikSite:X}, ArmsLate=0x{armsSite:X}, StrideVis={strideVisibleWov}, SkipCombat={skipCombatWeaponOverlap}, MotionSkipCbt={motionSkipCombat}, Enabled={initialEnabled}).");
+            Plugin.Log?.LogInfo($"[BotLateTickNativeOpt] Installed native x64 hooks (WOV=0x{wovSite:X}, Trig=0x{trigSite:X} LocalHalf={_trigLocalHalfRate} LocalStatic={(TrigLocalStaticReady ? TrigLocalStaticMaxAge.ToString() + "f" : "off")} AiStatic={(TrigLocalStaticReady ? TrigAiStaticMaxAge.ToString() + "f" : "off")} PlayerMc=+0x{_trigStaticPlayerMcOff:X}, Motion=0x{motionSite:X}, LimitMotion=0x{_limitMotionSite:X}, VPass=0x{vpassSite:X}, IkBatch=0x{ikSite:X}, Fbbik=0x{fbbikSite:X}, ArmsLate=0x{armsSite:X}, StrideVis={_strideVisibleWov}, SkipCombat={_skipCombatWov}, MotionSkipCbt={_motionSkipCombat}, Enabled={_userEnabled}).");
         }
         else
         {
@@ -350,9 +449,68 @@ internal static unsafe partial class BotLateTickNativeOpt
         }
     }
 
+    private static void CheckLatePrologueYields()
+    {
+        if (_trigInstalled && !_trigLateYielded && _trigMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_trigMethod, out string trigOwners))
+        {
+            _trigLateYielded = true;
+            _trigYielded = true;
+            NativeSimd.perfopt_trig_budget_hook_set_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("Player.UpdateTriggerColliderSearcher", $"late:{trigOwners}");
+        }
+        if (_vpassInstalled && !_vpassLateYielded && _vpassMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_vpassMethod, out string vpOwners))
+        {
+            _vpassLateYielded = true;
+            _vpassYielded = true;
+            NativeSimd.perfopt_vpass_hook_set_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("Player.VisualPass", $"late:{vpOwners}");
+        }
+        if (_ikBatchInstalled && !_ikBatchLateYielded && _ikBatchMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_ikBatchMethod, out string ikOwners))
+        {
+            _ikBatchLateYielded = true;
+            _ikBatchYielded = true;
+            NativeSimd.perfopt_ik_batch_hook_set_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("Player.EnqueueLocalSceneIkPlayer", $"late:{ikOwners}");
+        }
+        if (_fbbikInstalled && !_fbbikLateYielded && _fbbikMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_fbbikMethod, out string fbOwners))
+        {
+            _fbbikLateYielded = true;
+            _fbbikYielded = true;
+            NativeSimd.perfopt_fbbik_hook_set_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("Player.FBBIKUpdate", $"late:{fbOwners}");
+        }
+        if (_limitMotionInstalled && !_limitMotionLateYielded && _limitMotionMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_limitMotionMethod, out string lmOwners))
+        {
+            _limitMotionLateYielded = true;
+            _limitMotionYielded = true;
+            NativeSimd.perfopt_set_limit_motion_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("MovementContext.LimitMotionXZ", $"late:{lmOwners}");
+        }
+        if (_armsLateInstalled && !_armsLateLateYielded && _armsLateMethod != null
+            && Il2CppLookup.IsHarmonyPatched(_armsLateMethod, out string armsOwners))
+        {
+            _armsLateLateYielded = true;
+            _armsLateYielded = true;
+            NativeSimd.perfopt_arms_late_hook_set_enabled(0);
+            Il2CppLookup.RecordYieldedSubHook("Player.ArmsLateUpdate", $"late:{armsOwners}");
+        }
+    }
+
     internal static void SetRaidActive(bool inRaid)
     {
-        if (!inRaid) NativeSimd.perfopt_bot_late_clear_bots();
+        if (inRaid)
+        {
+            CheckLatePrologueYields();
+        }
+        else
+        {
+            NativeSimd.perfopt_bot_late_clear_bots();
+        }
         ApplySubHookEnableFlags(inRaid);
     }
 
@@ -363,29 +521,35 @@ internal static unsafe partial class BotLateTickNativeOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         if (_armsLateInstalled)
         {
-            NativeSimd.perfopt_arms_late_hook_uninstall();
+            if (_armsLateLateYielded) NativeSimd.perfopt_arms_late_hook_set_enabled(0);
+            else NativeSimd.perfopt_arms_late_hook_uninstall();
             _armsLateInstalled = false;
         }
         if (_limitMotionInstalled)
         {
-            NativeSimd.perfopt_uninstall_limit_motion_hook();
+            if (_limitMotionLateYielded) NativeSimd.perfopt_set_limit_motion_enabled(0);
+            else NativeSimd.perfopt_uninstall_limit_motion_hook();
             _limitMotionInstalled = false;
         }
         if (_fbbikInstalled)
         {
-            NativeSimd.perfopt_fbbik_hook_uninstall();
+            if (_fbbikLateYielded) NativeSimd.perfopt_fbbik_hook_set_enabled(0);
+            else NativeSimd.perfopt_fbbik_hook_uninstall();
             _fbbikInstalled = false;
         }
         if (_ikBatchInstalled)
         {
-            NativeSimd.perfopt_ik_batch_hook_uninstall();
+            if (_ikBatchLateYielded) NativeSimd.perfopt_ik_batch_hook_set_enabled(0);
+            else NativeSimd.perfopt_ik_batch_hook_uninstall();
             _ikBatchInstalled = false;
         }
         if (_vpassInstalled)
         {
-            NativeSimd.perfopt_vpass_hook_uninstall();
+            if (_vpassLateYielded) NativeSimd.perfopt_vpass_hook_set_enabled(0);
+            else NativeSimd.perfopt_vpass_hook_uninstall();
             _vpassInstalled = false;
         }
         if (_motionInstalled)
@@ -395,7 +559,8 @@ internal static unsafe partial class BotLateTickNativeOpt
         }
         if (_trigInstalled)
         {
-            NativeSimd.perfopt_trig_budget_hook_uninstall();
+            if (_trigLateYielded) NativeSimd.perfopt_trig_budget_hook_set_enabled(0);
+            else NativeSimd.perfopt_trig_budget_hook_uninstall();
             _trigInstalled = false;
         }
         if (_wovInstalled)
@@ -431,13 +596,13 @@ internal static unsafe partial class BotLateTickNativeOpt
     {
         bool active = _userEnabled && !_presetBypass && inRaid;
         if (_wovInstalled) NativeSimd.perfopt_wov_hook_set_enabled(active ? 1 : 0);
-        if (_trigInstalled) NativeSimd.perfopt_trig_budget_hook_set_enabled((active && _trigUserEnabled) ? 1 : 0);
+        if (_trigInstalled) NativeSimd.perfopt_trig_budget_hook_set_enabled((active && _trigUserEnabled && !_trigLateYielded) ? 1 : 0);
         if (_motionInstalled) NativeSimd.perfopt_motion_hook_set_enabled((active && _motionUserEnabled && !_remotePeersActive) ? 1 : 0);
-        if (_vpassInstalled) NativeSimd.perfopt_vpass_hook_set_enabled((active && _vpassUserEnabled) ? 1 : 0);
-        if (_ikBatchInstalled) NativeSimd.perfopt_ik_batch_hook_set_enabled((active && _ikBatchUserEnabled) ? 1 : 0);
-        if (_fbbikInstalled) NativeSimd.perfopt_fbbik_hook_set_enabled((active && _fbbikUserEnabled) ? 1 : 0);
-        if (_limitMotionInstalled) NativeSimd.perfopt_set_limit_motion_enabled((active && _limitMotionUserEnabled) ? 1 : 0);
-        if (_armsLateInstalled) NativeSimd.perfopt_arms_late_hook_set_enabled((active && _armsLateUserEnabled) ? 1 : 0);
+        if (_vpassInstalled) NativeSimd.perfopt_vpass_hook_set_enabled((active && _vpassUserEnabled && !_vpassLateYielded) ? 1 : 0);
+        if (_ikBatchInstalled) NativeSimd.perfopt_ik_batch_hook_set_enabled((active && _ikBatchUserEnabled && !_ikBatchLateYielded) ? 1 : 0);
+        if (_fbbikInstalled) NativeSimd.perfopt_fbbik_hook_set_enabled((active && _fbbikUserEnabled && !_fbbikLateYielded) ? 1 : 0);
+        if (_limitMotionInstalled) NativeSimd.perfopt_set_limit_motion_enabled((active && _limitMotionUserEnabled && !_limitMotionLateYielded) ? 1 : 0);
+        if (_armsLateInstalled) NativeSimd.perfopt_arms_late_hook_set_enabled((active && _armsLateUserEnabled && !_armsLateLateYielded) ? 1 : 0);
     }
 
     /// <summary>

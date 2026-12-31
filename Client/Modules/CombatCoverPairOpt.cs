@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Comfort.Common;
@@ -24,8 +25,15 @@ internal static unsafe class CombatCoverPairOpt
 
     private const int MaxPlayers = 128;
 
+    private static bool _deferPending;
     private static bool _coverInstalled;
     private static bool _pairInstalled;
+    private static bool _coverYielded;
+    private static bool _pairYielded;
+    private static bool _coverLateYielded;
+    private static bool _pairLateYielded;
+    private static MethodBase _coverMethod;
+    private static MethodBase _pairMethod;
     private static bool _coverCaveRegistered;
     private static bool _pairCaveRegistered;
     private static bool _raidActive;
@@ -128,11 +136,21 @@ internal static unsafe class CombatCoverPairOpt
         }
     }
 
-    public static bool IsHealthy => _coverInstalled || _pairInstalled;
+    public static bool IsHealthy => _deferPending || ((_coverInstalled || _coverYielded) && (_pairInstalled || _pairYielded));
     public static string HealthDetail => _healthDetail;
 
     public static void Initialize(bool initialEnabled, bool coverBurstEnabled, bool ecorePairEnabled, int coverMaxPerFrame = 12, int coverFrameBudgetUs = 250)
     {
+        _coverInstalled = false;
+        _pairInstalled = false;
+        _coverYielded = false;
+        _pairYielded = false;
+        _coverLateYielded = false;
+        _pairLateYielded = false;
+        _coverMethod = null;
+        _pairMethod = null;
+        _posGatherReady = false;
+
         _userEnabled = initialEnabled;
         _coverBurstEnabled = coverBurstEnabled;
         _ecorePairEnabled = ecorePairEnabled;
@@ -140,91 +158,119 @@ internal static unsafe class CombatCoverPairOpt
         _coverFrameBudgetUs = Math.Clamp(coverFrameBudgetUs, 0, 10000);
         _cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
 
+        _deferPending = true;
+        _healthDetail = "deferred_post_chainloader";
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
+
         var errors = new List<string>();
 
         // 1) Install 2B.3a CoverFindGraphSearchData.GetCover 10B hook
-        bool covFnOk = Il2CppLookup.TryGetDirectMethod(
+        bool covFnOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(global::CoverFindGraphSearchData),
             nameof(global::CoverFindGraphSearchData.GetCover),
             new[] { typeof(global::CoverSearchData) },
+            "CoverFindGraphSearchData.GetCover",
+            out MethodBase coverMethod,
             out _,
             out IntPtr fnGetCover,
+            out _coverYielded,
+            out _,
             errors);
 
-        IntPtr klassBotCoverInfo = Il2CppClassPointerStore<global::BotCoverSearchInfo>.NativeClassPtr;
-        if (klassBotCoverInfo == IntPtr.Zero)
+        if (!_coverYielded && covFnOk && fnGetCover != IntPtr.Zero)
         {
-            errors.Add("BotCoverSearchInfo NativeClassPtr == Zero");
-        }
-
-        int[] offs = new int[13];
-        bool covOffOk =
-            Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("Bot", out offs[0], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("CenterPos", out offs[1], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("SearchType", out offs[2], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("CheckShootHide", out offs[3], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("ArrayType", out offs[4], errors)
-            & Il2CppLookup.TryGetFieldOffset<BotOwner>("Id", out offs[5], errors)
-            & Il2CppLookup.TryGetFieldOffset<BotOwner>("GetPlayer", out offs[6], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::BotData>("_owner", out offs[7], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::CustomNavigationPoint>("_groupPoint", out offs[8], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::GroupPoint>("_inGame", out offs[9], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_ownerId", out offs[10], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_isSpotted", out offs[11], errors)
-            & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_block", out offs[12], errors);
-
-        if (covFnOk && covOffOk && fnGetCover != IntPtr.Zero && klassBotCoverInfo != IntPtr.Zero)
-        {
-            fixed (int* pOffs = offs)
+            IntPtr klassBotCoverInfo = Il2CppClassPointerStore<global::BotCoverSearchInfo>.NativeClassPtr;
+            if (klassBotCoverInfo == IntPtr.Zero)
             {
-                _coverInstalled = NativeSimd.perfopt_cover_hook_install(
-                    (nuint)fnGetCover, (nuint)klassBotCoverInfo, pOffs) != 0;
+                errors.Add("BotCoverSearchInfo NativeClassPtr == Zero");
             }
-            if (_coverInstalled)
+
+            int[] offs = new int[13];
+            bool covOffOk =
+                Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("Bot", out offs[0], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("CenterPos", out offs[1], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("SearchType", out offs[2], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("CheckShootHide", out offs[3], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::CoverSearchData>("ArrayType", out offs[4], errors)
+                & Il2CppLookup.TryGetFieldOffset<BotOwner>("Id", out offs[5], errors)
+                & Il2CppLookup.TryGetFieldOffset<BotOwner>("GetPlayer", out offs[6], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::BotData>("_owner", out offs[7], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::CustomNavigationPoint>("_groupPoint", out offs[8], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::GroupPoint>("_inGame", out offs[9], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_ownerId", out offs[10], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_isSpotted", out offs[11], errors)
+                & Il2CppLookup.TryGetFieldOffset<global::GroupPointInaGame>("_block", out offs[12], errors);
+
+            if (covOffOk && klassBotCoverInfo != IntPtr.Zero)
             {
-                NativeSimd.perfopt_cover_hook_set_max_per_frame(_coverMaxPerFrame);
-                NativeSimd.perfopt_cover_hook_set_budget_us(_coverFrameBudgetUs);
-            }
-            else
-            {
-                errors.Add("CoverFindGraphSearchData.GetCover 10B prologue signature mismatch");
+                fixed (int* pOffs = offs)
+                {
+                    _coverInstalled = NativeSimd.perfopt_cover_hook_install(
+                        (nuint)fnGetCover, (nuint)klassBotCoverInfo, pOffs) != 0;
+                }
+                if (_coverInstalled)
+                {
+                    _coverMethod = coverMethod;
+                    NativeSimd.perfopt_cover_hook_set_max_per_frame(_coverMaxPerFrame);
+                    NativeSimd.perfopt_cover_hook_set_budget_us(_coverFrameBudgetUs);
+                }
+                else
+                {
+                    errors.Add("CoverFindGraphSearchData.GetCover 10B prologue signature mismatch");
+                }
             }
         }
 
         // 2) Install 2B.3b BotsPairData.UpdateDist 6B hook + E-core DOD worker
-        bool pairFnOk = Il2CppLookup.TryGetDirectMethod(
+        bool pairFnOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(global::BotsPairData),
             nameof(global::BotsPairData.UpdateDist),
             Type.EmptyTypes,
+            "BotsPairData.UpdateDist",
+            out MethodBase pairMethod,
             out _,
             out IntPtr fnUpdateDist,
+            out _pairYielded,
+            out _,
             errors);
 
-        bool pairOffOk =
-            Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Person1", out int offP1, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Person2", out int offP2, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Dist", out int offDist, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Dir", out int offDir, errors);
-
-        bool mcOk = BotLateTickNativeOpt.TryResolvePlayerMovementContextOffset(out _offPlayerMc, errors);
-        bool prevOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("PreviousPosition", out _offMcPrevPos, errors);
-        bool deadOk = Il2CppLookup.TryGetFieldOffset<Player>("_isDeadAlready", out _offPlayerIsDead, errors);
-        _posGatherReady = mcOk && prevOk && deadOk && _offPlayerMc > 0 && _offMcPrevPos > 0;
-
-        if (pairFnOk && pairOffOk && _posGatherReady && fnUpdateDist != IntPtr.Zero)
+        if (!_pairYielded && pairFnOk && fnUpdateDist != IntPtr.Zero)
         {
-            _pairInstalled = NativeSimd.perfopt_pair_hook_install(
-                (nuint)fnUpdateDist, offP1, offP2, offDist, offDir) != 0;
-            if (_pairInstalled)
+            bool pairOffOk =
+                Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Person1", out int offP1, errors)
+                & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Person2", out int offP2, errors)
+                & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Dist", out int offDist, errors)
+                & Il2CppLookup.TryGetFieldOffset<global::BotsPairData>("Dir", out int offDir, errors);
+
+            bool mcOk = BotLateTickNativeOpt.TryResolvePlayerMovementContextOffset(out _offPlayerMc, errors);
+            bool prevOk = Il2CppLookup.TryGetFieldOffset<MovementContext>("PreviousPosition", out _offMcPrevPos, errors);
+            bool deadOk = Il2CppLookup.TryGetFieldOffset<Player>("_isDeadAlready", out _offPlayerIsDead, errors);
+            _posGatherReady = mcOk && prevOk && deadOk && _offPlayerMc > 0 && _offMcPrevPos > 0;
+
+            if (pairOffOk && _posGatherReady)
             {
-                if (ecorePairEnabled)
+                _pairInstalled = NativeSimd.perfopt_pair_hook_install(
+                    (nuint)fnUpdateDist, offP1, offP2, offDist, offDir) != 0;
+                if (_pairInstalled)
                 {
-                    StartWorker();
+                    _pairMethod = pairMethod;
+                    if (_ecorePairEnabled)
+                    {
+                        StartWorker();
+                    }
                 }
-            }
-            else
-            {
-                errors.Add("BotsPairData.UpdateDist 6B prologue signature mismatch");
+                else
+                {
+                    errors.Add("BotsPairData.UpdateDist 6B prologue signature mismatch");
+                }
             }
         }
 
@@ -234,9 +280,9 @@ internal static unsafe class CombatCoverPairOpt
         if (errors.Count == 0)
         {
             nuint cSite = 0, pSite = 0;
-            NativeSimd.perfopt_cover_hook_get_stats(null, null, null, &cSite);
-            NativeSimd.perfopt_pair_hook_get_stats(null, null, &pSite);
-            Plugin.Log?.LogInfo($"[CombatCoverPairOpt] Installed (GetCover=0x{cSite:X} MaxBurst={_coverMaxPerFrame}, PairUpdateDist=0x{pSite:X} ECoreMask=0x{CpuAffinityOpt.ECoreMask:X}, Enabled={initialEnabled}).");
+            if (_coverInstalled) NativeSimd.perfopt_cover_hook_get_stats(null, null, null, &cSite);
+            if (_pairInstalled) NativeSimd.perfopt_pair_hook_get_stats(null, null, &pSite);
+            Plugin.Log?.LogInfo($"[CombatCoverPairOpt] Installed (GetCover=0x{cSite:X} MaxBurst={_coverMaxPerFrame}, PairUpdateDist=0x{pSite:X} ECoreMask=0x{CpuAffinityOpt.ECoreMask:X}, Enabled={_userEnabled}).");
         }
         else
         {
@@ -247,17 +293,38 @@ internal static unsafe class CombatCoverPairOpt
     public static void SetRaidActive(bool active)
     {
         _raidActive = active;
-        if (!active)
+        if (active)
         {
-            NativeSimd.perfopt_cover_cache_reset();
-            NativeSimd.perfopt_pair_table_reset();
+            if (_coverInstalled && !_coverLateYielded && _coverMethod != null
+                && Il2CppLookup.IsHarmonyPatched(_coverMethod, out string covOwners))
+            {
+                _coverLateYielded = true;
+                _coverYielded = true;
+                NativeSimd.perfopt_cover_hook_set_enabled(0);
+                NativeSimd.perfopt_cover_cache_reset();
+                Il2CppLookup.RecordYieldedSubHook("CoverFindGraphSearchData.GetCover", $"late:{covOwners}");
+            }
+            if (_pairInstalled && !_pairLateYielded && _pairMethod != null
+                && Il2CppLookup.IsHarmonyPatched(_pairMethod, out string pairOwners))
+            {
+                _pairLateYielded = true;
+                _pairYielded = true;
+                NativeSimd.perfopt_pair_hook_set_enabled(0);
+                NativeSimd.perfopt_pair_table_reset();
+                Il2CppLookup.RecordYieldedSubHook("BotsPairData.UpdateDist", $"late:{pairOwners}");
+            }
+        }
+        else
+        {
+            if (_coverInstalled) NativeSimd.perfopt_cover_cache_reset();
+            if (_pairInstalled) NativeSimd.perfopt_pair_table_reset();
         }
         ApplyRuntimeState();
     }
 
     public static void OnRaidUpdate(int frame)
     {
-        if (!_raidActive || !EffectiveEnabled || !_ecorePairEnabled || !_pairInstalled || !_posGatherReady)
+        if (!_raidActive || !EffectiveEnabled || !_ecorePairEnabled || !_pairInstalled || _pairLateYielded || !_posGatherReady)
         {
             return;
         }
@@ -311,18 +378,21 @@ internal static unsafe class CombatCoverPairOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         _userEnabled = false;
         _raidActive = false;
         ApplyRuntimeState();
         StopWorker();
         if (_coverInstalled)
         {
-            NativeSimd.perfopt_cover_hook_uninstall();
+            if (_coverLateYielded) NativeSimd.perfopt_cover_hook_set_enabled(0);
+            else NativeSimd.perfopt_cover_hook_uninstall();
             _coverInstalled = false;
         }
         if (_pairInstalled)
         {
-            NativeSimd.perfopt_pair_hook_uninstall();
+            if (_pairLateYielded) NativeSimd.perfopt_pair_hook_set_enabled(0);
+            else NativeSimd.perfopt_pair_hook_uninstall();
             _pairInstalled = false;
         }
         FreeBuffers();
@@ -334,11 +404,11 @@ internal static unsafe class CombatCoverPairOpt
         if (_coverInstalled)
         {
             NativeSimd.perfopt_cover_hook_set_headless_mode(PerfOptFrameDriver.IsHeadless ? 1 : 0);
-            NativeSimd.perfopt_cover_hook_set_enabled((active && _coverBurstEnabled) ? 1 : 0);
+            NativeSimd.perfopt_cover_hook_set_enabled((active && _coverBurstEnabled && !_coverLateYielded) ? 1 : 0);
         }
         if (_pairInstalled)
         {
-            NativeSimd.perfopt_pair_hook_set_enabled((active && _ecorePairEnabled) ? 1 : 0);
+            NativeSimd.perfopt_pair_hook_set_enabled((active && _ecorePairEnabled && !_pairLateYielded) ? 1 : 0);
         }
     }
 
@@ -428,15 +498,17 @@ internal static unsafe class CombatCoverPairOpt
         NativeHookHelper.TryRegisterCave(ref _pairCaveRegistered, _pairInstalled, "PairUpdateDistStub", NativeSimd.perfopt_pair_hook_get_cave);
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
         public string Id => "cover_pair_opt";
         public bool Enabled { get => CombatCoverPairOpt.Enabled; set => CombatCoverPairOpt.Enabled = value; }
         public bool IsHealthy => CombatCoverPairOpt.IsHealthy;
         public string HealthDetail => CombatCoverPairOpt.HealthDetail;
-        public int ActiveNativeHookCount => (_coverInstalled ? 1 : 0) + (_pairInstalled ? 1 : 0);
+        public int ActiveNativeHookCount =>
+            (_coverInstalled && !_coverLateYielded ? 1 : 0) + (_pairInstalled && !_pairLateYielded ? 1 : 0);
         public void SetRaidActive(bool inRaid) => CombatCoverPairOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => CombatCoverPairOpt.TryRegisterCodeCavesWithTelemetry();
+        public void InstallDeferredNativeHooks() => CombatCoverPairOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) => CombatCoverPairOpt.OnRaidUpdate(frame);
         public void OnRaidExit() => CombatCoverPairOpt.OnRaidExit();
         public void Shutdown() => CombatCoverPairOpt.Shutdown();

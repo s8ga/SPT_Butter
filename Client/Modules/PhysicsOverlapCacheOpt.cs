@@ -36,9 +36,13 @@ internal static unsafe class PhysicsOverlapCacheOpt
     private static int _caCountOffset = -1;
     private static bool _offsetsValid;
 
+    private static bool _deferPending;
     private static bool _ceInstalled;
     private static bool _ceCamInstalled;
     private static bool _sccInstalled;
+    private static bool _ceYielded;
+    private static bool _ceCamYielded;
+    private static bool _sccYielded;
     private static volatile bool _userEnabled;
     private static volatile bool _camUserEnabled = true;
     private static bool _isHealthy;
@@ -55,7 +59,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
     public static bool CeInstalled => _ceInstalled && NativeSimd.perfopt_overlap_ce_hook_is_installed() != 0;
     public static bool CeCamInstalled => _ceCamInstalled && NativeSimd.perfopt_overlap_ce_cam_hook_is_installed() != 0;
     public static bool SccInstalled => _sccInstalled && NativeSimd.perfopt_overlap_scc_hook_is_installed() != 0;
-    public static bool IsHealthy => _isHealthy;
+    public static bool IsHealthy => _deferPending || _isHealthy;
     public static string HealthDetail => _healthDetail;
 
     public static bool Enabled
@@ -181,12 +185,31 @@ internal static unsafe class PhysicsOverlapCacheOpt
 
     public static void Initialize(bool initialEnabled, int ceMaxAgeFrames, int sccMaxAgeFrames, float sccMaxMoveDist, float ceMaxMoveDist, bool cameraEnabled = true)
     {
+        _ceInstalled = false;
+        _ceCamInstalled = false;
+        _sccInstalled = false;
+        _ceYielded = false;
+        _ceCamYielded = false;
+        _sccYielded = false;
+        _userEnabled = initialEnabled;
         _camUserEnabled = cameraEnabled;
         _ceMaxAgeFrames = Math.Clamp(ceMaxAgeFrames, 1, 60);
         _sccMaxAgeFrames = Math.Clamp(sccMaxAgeFrames, 1, 60);
         _sccMaxMoveDist = Math.Clamp(sccMaxMoveDist, 0.02f, 0.25f);
         _ceMaxMoveDist = Math.Clamp(ceMaxMoveDist, 0.02f, 0.45f);
         NativeSimd.perfopt_overlap_cache_reset();
+        _deferPending = true;
+        _isHealthy = false;
+        _healthDetail = "deferred_post_chainloader";
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
 
         var errors = new List<string>();
         if (!ResolveOffsets(errors))
@@ -206,15 +229,18 @@ internal static unsafe class PhysicsOverlapCacheOpt
             out IntPtr ceRefreshPtr,
             errors);
 
-        bool ceCtmOk = Il2CppLookup.TryGetDirectMethod(
+        bool ceCtmOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(global::ColliderExtrusion),
             nameof(global::ColliderExtrusion.CalculateThroughMotion),
             new[] { typeof(Vector3) },
+            "ColliderExtrusion.CalculateThroughMotion",
             out _,
             out IntPtr ceCtmPtr,
+            out _ceYielded,
+            out _,
             errors);
 
-        if (ceTargetOk && ceCtmOk && ceRefreshPtr != IntPtr.Zero && ceCtmPtr != IntPtr.Zero)
+        if (!_ceYielded && ceTargetOk && ceCtmOk && ceRefreshPtr != IntPtr.Zero && ceCtmPtr != IntPtr.Zero)
         {
             var callerBases = stackalloc nuint[3];
             var scanStarts = stackalloc uint[3];
@@ -229,7 +255,9 @@ internal static unsafe class PhysicsOverlapCacheOpt
                     nameof(global::ColliderExtrusion.Calculate),
                     Type.EmptyTypes,
                     out _,
-                    out IntPtr ceCalc0Ptr) && ceCalc0Ptr != IntPtr.Zero)
+                    out IntPtr ceCalc0Ptr)
+                && ceCalc0Ptr != IntPtr.Zero
+                && Il2CppLookup.IsAddressInGameAssembly(ceCalc0Ptr))
             {
                 callerBases[cnt] = (nuint)ceCalc0Ptr;
                 scanStarts[cnt] = CeCalc0ScanStart;
@@ -242,7 +270,9 @@ internal static unsafe class PhysicsOverlapCacheOpt
                     nameof(global::ColliderExtrusion.Calculate),
                     new[] { typeof(Vector3), typeof(Quaternion), typeof(float) },
                     out _,
-                    out IntPtr ceCalc3Ptr) && ceCalc3Ptr != IntPtr.Zero)
+                    out IntPtr ceCalc3Ptr)
+                && ceCalc3Ptr != IntPtr.Zero
+                && Il2CppLookup.IsAddressInGameAssembly(ceCalc3Ptr))
             {
                 callerBases[cnt] = (nuint)ceCalc3Ptr;
                 scanStarts[cnt] = CeCalc3ScanStart;
@@ -267,12 +297,15 @@ internal static unsafe class PhysicsOverlapCacheOpt
             {
                 errors.Add($"CE RefreshNeighbours x64 callsite mismatch (Refresh=0x{ceRefreshPtr:X})");
             }
-            else if (Il2CppLookup.TryGetDirectMethod(
+            else if (Il2CppLookup.TryResolveMidFunctionTarget(
                          typeof(global::EFT.CameraControl.CameraState),
                          nameof(global::EFT.CameraControl.CameraState.CalculateSafePosition),
                          new[] { typeof(global::ColliderExtrusion), typeof(Vector3), typeof(Quaternion), typeof(Vector3) },
+                         "CameraState.CalculateSafePosition",
                          out _,
                          out IntPtr camSafePosPtr,
+                         out _ceCamYielded,
+                         out _,
                          errors) && camSafePosPtr != IntPtr.Zero)
             {
                 _ceCamInstalled = NativeSimd.perfopt_overlap_ce_cam_hook_install(
@@ -293,7 +326,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
             out IntPtr sccUpdPtr,
             errors);
 
-        bool sccResOk = Il2CppLookup.TryGetDirectMethod(
+        bool sccResOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(global::SimpleCharacterController),
             nameof(global::SimpleCharacterController.ResolvePenetration),
             new[]
@@ -307,11 +340,14 @@ internal static unsafe class PhysicsOverlapCacheOpt
                 typeof(Vector3).MakeByRefType(),
                 typeof(bool).MakeByRefType()
             },
+            "SimpleCharacterController.ResolvePenetration",
             out _,
             out IntPtr sccResolvePtr,
+            out _sccYielded,
+            out _,
             errors);
 
-        if (sccTargetOk && sccResOk && sccUpdPtr != IntPtr.Zero && sccResolvePtr != IntPtr.Zero)
+        if (!_sccYielded && sccTargetOk && sccResOk && sccUpdPtr != IntPtr.Zero && sccResolvePtr != IntPtr.Zero)
         {
             _sccInstalled = NativeSimd.perfopt_overlap_scc_hook_install(
                 (nuint)sccResolvePtr,
@@ -331,9 +367,12 @@ internal static unsafe class PhysicsOverlapCacheOpt
         }
 
         ApplyParams();
-        _isHealthy = _ceInstalled && _ceCamInstalled && _sccInstalled;
+        _isHealthy = _offsetsValid
+            && (_ceInstalled || _ceYielded)
+            && (_ceCamInstalled || _ceCamYielded || _ceYielded)
+            && (_sccInstalled || _sccYielded);
         _healthDetail = _isHealthy ? "ok" : string.Join("; ", errors);
-        Enabled = initialEnabled && _isHealthy;
+        Enabled = _userEnabled && _isHealthy;
         TryRegisterCodeCavesWithTelemetry();
 
         GetCeStats(out _, out _, out _, out nuint ceSite, out uint ceSiteCount);
@@ -341,7 +380,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
         GetSccStats(out _, out _, out _, out nuint sccSite);
         if (_isHealthy)
         {
-            Plugin.Log?.LogInfo($"[PhysicsOverlapCacheOpt] Installed native x64 hooks (CE sites={ceSiteCount} primary=0x{ceSite:X} cam=0x{ceCamSite:X} move={_ceMaxMoveDist:F2}m, SCC site=0x{sccSite:X} move={_sccMaxMoveDist:F2}m, Enabled={initialEnabled}, CamEnabled={cameraEnabled}).");
+            Plugin.Log?.LogInfo($"[PhysicsOverlapCacheOpt] Installed native x64 hooks (CE sites={ceSiteCount} primary=0x{ceSite:X} cam=0x{ceCamSite:X} move={_ceMaxMoveDist:F2}m, SCC site=0x{sccSite:X} move={_sccMaxMoveDist:F2}m, Enabled={Enabled}, CamEnabled={_camUserEnabled}).");
         }
         else
         {
@@ -367,6 +406,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         _ceCamInstalled = false;
         if (_sccInstalled)
         {
@@ -399,7 +439,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
         return ok;
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
         public string Id => "phys_overlap_cache";
         public bool Enabled { get => PhysicsOverlapCacheOpt.Enabled; set => PhysicsOverlapCacheOpt.Enabled = value; }
@@ -408,6 +448,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
         public int ActiveNativeHookCount => (_ceInstalled ? 1 : 0) + (_ceCamInstalled ? 1 : 0) + (_sccInstalled ? 1 : 0);
         public void SetRaidActive(bool inRaid) => PhysicsOverlapCacheOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsOverlapCacheOpt.TryRegisterCodeCavesWithTelemetry();
+        public void InstallDeferredNativeHooks() => PhysicsOverlapCacheOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() => PhysicsOverlapCacheOpt.OnRaidExit();
         public void Shutdown() => PhysicsOverlapCacheOpt.Shutdown();

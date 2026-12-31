@@ -543,7 +543,29 @@ public sealed class Plugin : BasePlugin
         string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
         string detectedStr = detectedMods.Length == 0 ? "none" : string.Join("; ", detectedMods);
 
-        Log.LogInfo($"[{ModInfo.Name}] Loaded v{ModInfo.DisplayVersion} (Healthy={healthyCount}/{_registeredModules.Length}, Active={activeCount}/{_registeredModules.Length}, AppliedPatches={nativePatchCount + harmonyPatchCount} [Native={nativePatchCount}, Harmony={harmonyPatchCount}], DetectedMods={detectedMods.Length} [{detectedStr}], Yielded={yieldedHooks.Length} [{yieldedStr}], Topology={PerfOptFrameDriver.Topology}, CPU={CpuAffinityOpt.TopologySummary}, OrigMask=0x{CpuAffinityOpt.OriginalMask:X}, CurMask=0x{CpuAffinityOpt.ReadCurrentProcessMask():X}).");
+        Log.LogInfo($"[{ModInfo.Name}] Phase 1 loaded v{ModInfo.DisplayVersion}: Engine & Harmony active; deferring GameAssembly native hooks to post-chainloader frame 1 (Healthy={healthyCount}/{_registeredModules.Length}, Active={activeCount}/{_registeredModules.Length}, AppliedPatches={nativePatchCount + harmonyPatchCount} [Native={nativePatchCount}, Harmony={harmonyPatchCount}], DetectedMods={detectedMods.Length} [{detectedStr}], Yielded={yieldedHooks.Length} [{yieldedStr}], Topology={PerfOptFrameDriver.Topology}, CPU={CpuAffinityOpt.TopologySummary}, OrigMask=0x{CpuAffinityOpt.OriginalMask:X}, CurMask=0x{CpuAffinityOpt.ReadCurrentProcessMask():X}).");
+    }
+
+    internal static void OnPostChainloaderHooksReady()
+    {
+        if (TelemetryBusBridge.IsAvailable)
+        {
+            for (int i = 0; i < _registeredModules.Length; i++)
+            {
+                if (_registeredModules[i] is ICodeCaveProvider provider)
+                {
+                    provider.RegisterCodeCaves();
+                }
+            }
+        }
+
+        GetPatchCounts(out int activeCount, out int healthyCount, out int nativePatchCount, out int harmonyPatchCount);
+        string[] yieldedHooks = Il2CppLookup.GetYieldedSubHookDetails();
+        string yieldedStr = yieldedHooks.Length == 0 ? "none" : string.Join("; ", yieldedHooks);
+        string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
+        string detectedStr = detectedMods.Length == 0 ? "none" : string.Join("; ", detectedMods);
+
+        Log?.LogInfo($"[{ModInfo.Name}] Loaded v{ModInfo.DisplayVersion} (Post-Chainloader Ready: Healthy={healthyCount}/{_registeredModules.Length}, Active={activeCount}/{_registeredModules.Length}, AppliedPatches={nativePatchCount + harmonyPatchCount} [Native={nativePatchCount}, Harmony={harmonyPatchCount}], DetectedMods={detectedMods.Length} [{detectedStr}], Yielded={yieldedHooks.Length} [{yieldedStr}], Topology={PerfOptFrameDriver.Topology}, CPU={CpuAffinityOpt.TopologySummary}, OrigMask=0x{CpuAffinityOpt.OriginalMask:X}, CurMask=0x{CpuAffinityOpt.ReadCurrentProcessMask():X}).");
     }
 
     internal static void GetPatchCounts(out int activeModules, out int healthyModules, out int nativeHooks, out int harmonyPatches)

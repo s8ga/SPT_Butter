@@ -15,17 +15,19 @@ namespace SPT_Butter.Modules;
 /// </summary>
 internal static class ArmorLogOpt
 {
+    private static bool _deferPending;
     private static bool _installed;
+    private static bool _yielded;
     private static volatile bool _enabled = true;
     private static string _healthDetail = "uninitialized";
 
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
-    public static bool IsHealthy => _installed;
+    public static bool IsHealthy => _deferPending || _installed || _yielded;
     public static string HealthDetail => _healthDetail;
 
     public static bool Enabled
     {
-        get => _enabled;
+        get => _installed && _enabled;
         set
         {
             if (_enabled == value) return;
@@ -39,9 +41,41 @@ internal static class ArmorLogOpt
 
     public static void Initialize(bool initialEnabled)
     {
+        _installed = false;
+        _yielded = false;
+        _enabled = initialEnabled;
+        _deferPending = true;
+        _healthDetail = "deferred_post_chainloader";
+    }
+
+    internal static void InstallDeferredNativeHooks()
+    {
+        if (!_deferPending)
+        {
+            return;
+        }
+        _deferPending = false;
+
         var errors = new List<string>();
-        bool okPen = Il2CppLookup.TryGetDirectMethod(
-            typeof(ArmorComponent), "SetPenetrationStatus", new[] { typeof(EFT.Ballistics.Shot) }, out _, out IntPtr fnPen, errors);
+        bool okPen = Il2CppLookup.TryResolveMidFunctionTarget(
+            typeof(ArmorComponent),
+            "SetPenetrationStatus",
+            new[] { typeof(EFT.Ballistics.Shot) },
+            "ArmorComponent.SetPenetrationStatus",
+            out _,
+            out IntPtr fnPen,
+            out _yielded,
+            out string yieldReason,
+            errors);
+
+        if (_yielded)
+        {
+            _installed = false;
+            _enabled = false;
+            _healthDetail = $"yielded ({yieldReason})";
+            return;
+        }
+
         bool okLog = Il2CppLookup.TryGetDirectMethod(
             typeof(Debug), "Log", new[] { typeof(Il2CppSystem.Object) }, out _, out IntPtr fnLog, errors);
 
@@ -63,7 +97,6 @@ internal static class ArmorLogOpt
             return;
         }
 
-        _enabled = initialEnabled;
         NativeSimd.perfopt_armor_log_hook_set_enabled((_enabled && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
         _healthDetail = "ok";
         Plugin.Log?.LogInfo($"[ArmorLogOpt] Installed single call-site armor-block log bypass at 0x{NativeSimd.perfopt_armor_log_hook_get_site():X} (Enabled={_enabled}).");
@@ -79,6 +112,7 @@ internal static class ArmorLogOpt
 
     public static void Shutdown()
     {
+        _deferPending = false;
         _enabled = false;
         if (_installed)
         {
@@ -87,7 +121,7 @@ internal static class ArmorLogOpt
         }
     }
 
-    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook
+    private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, IDeferredNativeHookModule
     {
         public string Id => "armor_log_opt";
         public bool Enabled { get => ArmorLogOpt.Enabled; set => ArmorLogOpt.Enabled = value; }
@@ -95,6 +129,7 @@ internal static class ArmorLogOpt
         public string HealthDetail => ArmorLogOpt.HealthDetail;
         public int ActiveNativeHookCount => _installed ? 1 : 0;
         public void SetRaidActive(bool inRaid) => ArmorLogOpt.SetRaidActive(inRaid);
+        public void InstallDeferredNativeHooks() => ArmorLogOpt.InstallDeferredNativeHooks();
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() { }
         public void Shutdown() => ArmorLogOpt.Shutdown();

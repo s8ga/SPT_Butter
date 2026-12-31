@@ -13,6 +13,8 @@ namespace SPT_Butter.Modules;
 /// </summary>
 internal sealed unsafe class AudioTickNativeOpt : SingleNativeHookModule
 {
+    private bool _activeHalfRate = true;
+
     public static AudioTickNativeOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
 
@@ -29,9 +31,10 @@ internal sealed unsafe class AudioTickNativeOpt : SingleNativeHookModule
 
     public bool ActiveHalfRate
     {
-        get => IsLocallyInstalled && NativeSimd.perfopt_audio_hook_get_active_half_rate() != 0;
+        get => IsLocallyInstalled ? NativeSimd.perfopt_audio_hook_get_active_half_rate() != 0 : _activeHalfRate;
         set
         {
+            _activeHalfRate = value;
             if (IsLocallyInstalled) NativeSimd.perfopt_audio_hook_set_active_half_rate(value ? 1 : 0);
         }
     }
@@ -48,14 +51,30 @@ internal sealed unsafe class AudioTickNativeOpt : SingleNativeHookModule
 
     private void InitializeCore(bool initialEnabled, bool activeHalfRate)
     {
+        _activeHalfRate = activeHalfRate;
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
+
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
-        bool muOk = Il2CppLookup.TryGetDirectMethod(
+        bool muOk = Il2CppLookup.TryResolvePrologueTarget(
             typeof(global::BetterSource),
             nameof(global::BetterSource.ManualUpdate),
             Type.EmptyTypes,
+            "BetterSource.ManualUpdate",
+            out System.Reflection.MethodBase muMethod,
             out _,
             out IntPtr muPtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("BetterSource.ManualUpdate", yieldReason);
+            return;
+        }
 
         bool needOk = Il2CppLookup.TryGetFieldOffset<global::BetterSource>("_needUpdate", out int offNeed, errors);
         bool fadeOk = Il2CppLookup.TryGetFieldOffset<global::BetterSource>("_isFading", out int offFade, errors);
@@ -69,16 +88,19 @@ internal sealed unsafe class AudioTickNativeOpt : SingleNativeHookModule
         }
 
         bool ok = NativeSimd.perfopt_audio_hook_install((nuint)muPtr, offNeed, offFade, offStop, offCull) != 0;
-        CompleteInstall(
-            initialEnabled,
+        if (CompleteInstall(
+            UserEnabled,
             ok,
             $"BetterSource.ManualUpdate 15B prologue x64 signature mismatch at 0x{muPtr:X}",
-            applyInitialParams: () => NativeSimd.perfopt_audio_hook_set_active_half_rate(activeHalfRate ? 1 : 0),
+            applyInitialParams: () => NativeSimd.perfopt_audio_hook_set_active_half_rate(_activeHalfRate ? 1 : 0),
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[AudioTickNativeOpt] Installed native x64 BetterSource.ManualUpdate budgeter at 0x{site:X} (ActiveHalfRate={activeHalfRate}, Enabled={initialEnabled}).");
-            });
+                Plugin.Log?.LogInfo($"[AudioTickNativeOpt] Installed native x64 BetterSource.ManualUpdate budgeter at 0x{site:X} (ActiveHalfRate={_activeHalfRate}, Enabled={UserEnabled}).");
+            }))
+        {
+            BindPrologueLateGuard(muMethod, "BetterSource.ManualUpdate");
+        }
     }
 
     protected override void RegisterExtraMutators(PerfOptMutatorTable mutators)

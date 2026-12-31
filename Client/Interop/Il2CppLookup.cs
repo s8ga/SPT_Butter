@@ -472,6 +472,268 @@ internal static unsafe class Il2CppLookup
         return a >= _gameAssemblyBase && a < _gameAssemblyEnd;
     }
 
+    public static bool IsNativeEntryDetoured(IntPtr nativeFnPtr, out string detourReason)
+    {
+        detourReason = string.Empty;
+        if (nativeFnPtr == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (!IsAddressInGameAssembly(nativeFnPtr))
+        {
+            detourReason = "external MethodInfo redirect outside GameAssembly.dll";
+            return true;
+        }
+
+        EnsureGameAssemblyRange();
+        ulong a = (ulong)nativeFnPtr;
+        if (_gameAssemblyEnd > _gameAssemblyBase && (a + 13u) > _gameAssemblyEnd)
+        {
+            return false;
+        }
+
+        try
+        {
+            byte* p = (byte*)nativeFnPtr;
+            if (p[0] == 0xE9)
+            {
+                detourReason = "external native E9 prologue detour";
+                return true;
+            }
+            if (p[0] == 0xFF && p[1] == 0x25)
+            {
+                detourReason = "external native FF25 indirect detour";
+                return true;
+            }
+            if (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0)
+            {
+                detourReason = "external native mov-rax-jmp detour";
+                return true;
+            }
+            if (p[0] == 0x49 && (p[1] == 0xBA || p[1] == 0xBB) && p[10] == 0x41 && p[11] == 0xFF && (p[12] == 0xE2 || p[12] == 0xE3))
+            {
+                detourReason = "external native mov-r10/r11-jmp detour";
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    public static bool TryResolvePrologueTarget(
+        Type interopType,
+        string methodName,
+        Type[] parameterTypes,
+        string hookLabel,
+        out MethodBase resolvedMethod,
+        out IntPtr methodInfoPtr,
+        out IntPtr nativeFnPtr,
+        out bool yielded,
+        out string yieldReason,
+        List<string> errors = null)
+    {
+        resolvedMethod = null;
+        methodInfoPtr = IntPtr.Zero;
+        nativeFnPtr = IntPtr.Zero;
+        yielded = false;
+        yieldReason = string.Empty;
+        string label = $"{interopType?.FullName ?? "?"}.{methodName}";
+
+        try
+        {
+            MethodInfo mi = interopType?.GetMethod(
+                methodName,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static,
+                null,
+                parameterTypes ?? Type.EmptyTypes,
+                null);
+            if (mi == null)
+            {
+                errors?.Add($"{label} MethodInfo not found");
+                return false;
+            }
+
+            resolvedMethod = mi;
+            if (IsHarmonyPatched(mi, out string owners))
+            {
+                yielded = true;
+                yieldReason = owners;
+                RecordYieldedSubHook(hookLabel ?? label, owners);
+                return false;
+            }
+
+            FieldInfo field = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(mi);
+            if (field == null)
+            {
+                errors?.Add($"{label} MethodInfoPtr field not found");
+                return false;
+            }
+
+            methodInfoPtr = (IntPtr)field.GetValue(null);
+            if (methodInfoPtr == IntPtr.Zero)
+            {
+                errors?.Add($"{label} MethodInfoPtr is zero");
+                return false;
+            }
+
+            nativeFnPtr = IL2CPP.GetDirectCallPointer(methodInfoPtr);
+            if (nativeFnPtr == IntPtr.Zero)
+            {
+                nativeFnPtr = *(IntPtr*)methodInfoPtr;
+            }
+            if (nativeFnPtr == IntPtr.Zero)
+            {
+                errors?.Add($"{label} native methodPointer is zero");
+                return false;
+            }
+
+            if (IsNativeEntryDetoured(nativeFnPtr, out string detourReason))
+            {
+                yielded = true;
+                yieldReason = detourReason;
+                RecordYieldedSubHook(hookLabel ?? label, detourReason);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errors?.Add($"{label} exception: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryResolveUniquePrologueTargetByName(
+        Type interopType,
+        string methodName,
+        string hookLabel,
+        out MethodBase resolvedMethod,
+        out IntPtr methodInfoPtr,
+        out IntPtr nativeFnPtr,
+        out bool yielded,
+        out string yieldReason,
+        List<string> errors = null)
+    {
+        resolvedMethod = null;
+        methodInfoPtr = IntPtr.Zero;
+        nativeFnPtr = IntPtr.Zero;
+        yielded = false;
+        yieldReason = string.Empty;
+        string label = $"{interopType?.FullName ?? "?"}.{methodName}";
+
+        try
+        {
+            MethodInfo[] candidates = interopType?.GetMethods(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly);
+            if (candidates == null)
+            {
+                errors?.Add($"{label} type or methods null");
+                return false;
+            }
+
+            MethodInfo matched = null;
+            FieldInfo matchedField = null;
+            int matchCount = 0;
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                MethodInfo m = candidates[i];
+                if (!string.Equals(m.Name, methodName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                FieldInfo field = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(m);
+                if (field == null)
+                {
+                    continue;
+                }
+                matched = m;
+                matchedField = field;
+                matchCount++;
+            }
+
+            if (matchCount != 1 || matched == null || matchedField == null)
+            {
+                errors?.Add($"{label} expected 1 declared IL2CPP method, found {matchCount}");
+                return false;
+            }
+
+            resolvedMethod = matched;
+            if (IsHarmonyPatched(matched, out string owners))
+            {
+                yielded = true;
+                yieldReason = owners;
+                RecordYieldedSubHook(hookLabel ?? label, owners);
+                return false;
+            }
+
+            methodInfoPtr = (IntPtr)matchedField.GetValue(null);
+            if (methodInfoPtr == IntPtr.Zero)
+            {
+                errors?.Add($"{label} MethodInfoPtr is zero");
+                return false;
+            }
+
+            nativeFnPtr = IL2CPP.GetDirectCallPointer(methodInfoPtr);
+            if (nativeFnPtr == IntPtr.Zero)
+            {
+                nativeFnPtr = *(IntPtr*)methodInfoPtr;
+            }
+            if (nativeFnPtr == IntPtr.Zero)
+            {
+                errors?.Add($"{label} native methodPointer is zero");
+                return false;
+            }
+
+            if (IsNativeEntryDetoured(nativeFnPtr, out string detourReason))
+            {
+                yielded = true;
+                yieldReason = detourReason;
+                RecordYieldedSubHook(hookLabel ?? label, detourReason);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errors?.Add($"{label} exception: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryResolveMidFunctionTarget(
+        Type interopType,
+        string methodName,
+        Type[] parameterTypes,
+        string hookLabel,
+        out IntPtr methodInfoPtr,
+        out IntPtr nativeFnPtr,
+        out bool yielded,
+        out string yieldReason,
+        List<string> errors = null)
+    {
+        yielded = false;
+        yieldReason = string.Empty;
+        if (!TryGetDirectMethod(interopType, methodName, parameterTypes, out methodInfoPtr, out nativeFnPtr, errors))
+        {
+            return false;
+        }
+
+        if (!IsAddressInGameAssembly(nativeFnPtr))
+        {
+            const string reason = "external MethodInfo redirect outside GameAssembly.dll";
+            yielded = true;
+            yieldReason = reason;
+            RecordYieldedSubHook(hookLabel ?? $"{interopType?.FullName ?? "?"}.{methodName}", reason);
+            return false;
+        }
+
+        return true;
+    }
+
     private static void EnsureGameAssemblyRange()
     {
         if (_gameAssemblyRangeResolved) return;
@@ -568,16 +830,27 @@ internal static unsafe class Il2CppLookup
                 _yieldedSubHookDetails.Add($"{hookName} -> {cleanReason}");
                 added = true;
             }
+            else if (cleanReason.StartsWith("late:", StringComparison.Ordinal))
+            {
+                int idx = _yieldedSubHooks.IndexOf(hookName);
+                if (idx >= 0 && idx < _yieldedSubHookDetails.Count)
+                {
+                    _yieldedSubHookDetails[idx] = $"{hookName} -> {cleanReason}";
+                }
+            }
         }
-        if (!string.Equals(cleanReason, "external Harmony patch", StringComparison.OrdinalIgnoreCase))
+        if (!cleanReason.StartsWith("external ", StringComparison.OrdinalIgnoreCase))
         {
-            string[] parts = cleanReason.Split(',');
+            bool isLate = cleanReason.StartsWith("late:", StringComparison.Ordinal);
+            string ownerSpan = isLate ? cleanReason.Substring(5) : cleanReason;
+            string prefix = isLate ? "late-yield:" : "yield:";
+            string[] parts = ownerSpan.Split(',');
             for (int i = 0; i < parts.Length; i++)
             {
                 string owner = parts[i].Trim();
-                if (!string.IsNullOrEmpty(owner))
+                if (!string.IsNullOrEmpty(owner) && !owner.StartsWith("external ", StringComparison.OrdinalIgnoreCase))
                 {
-                    RecordDetectedMod(owner, $"yield:{hookName}");
+                    RecordDetectedMod(owner, $"{prefix}{hookName}");
                 }
             }
         }

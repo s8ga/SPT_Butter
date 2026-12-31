@@ -56,6 +56,7 @@ internal static unsafe class PerfOptFrameDriver
     private static Func<bool> _fikaGetIsHeadless;
     private static Func<bool> _fikaGetIsServer;
     private static Func<bool> _fikaGetIsClient;
+    private static bool _postChainloaderHooksInstalled;
 
     public static IReadOnlyList<IPerfOptModule> Modules => _modules;
     public static int CurrentFrame { get; private set; }
@@ -81,6 +82,8 @@ internal static unsafe class PerfOptFrameDriver
     {
         _modules.Clear();
         _modules.AddRange(modules);
+        _postChainloaderHooksInstalled = false;
+        if (!_fikaTypeFound) _fikaReflectionChecked = false;
         _cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
         Il2CppLookup.TryGetFieldOffset<OpticCameraManagerRs>("_CurrentOpticSight_k__BackingField", out _offOpticCurSight, null);
         RefreshFikaTopology();
@@ -141,6 +144,8 @@ internal static unsafe class PerfOptFrameDriver
             _lateDriver = null;
         }
         _wasInRaid = false;
+        _postChainloaderHooksInstalled = false;
+        if (!_fikaTypeFound) _fikaReflectionChecked = false;
         _modules.Clear();
     }
 
@@ -284,9 +289,45 @@ internal static unsafe class PerfOptFrameDriver
         return *(IntPtr*)((byte*)expectedPtr + _cachedPtrOff) != IntPtr.Zero;
     }
 
+    private static void EnsurePostChainloaderHooksInstalled()
+    {
+        if (_postChainloaderHooksInstalled)
+        {
+            return;
+        }
+        _postChainloaderHooksInstalled = true;
+
+        if (!_fikaTypeFound)
+        {
+            _fikaReflectionChecked = false;
+        }
+        RefreshFikaTopology();
+        CorpseShadowOpt.RefreshPostChainloaderInterop();
+        BotHearingPathOpt.RefreshPostChainloaderInterop();
+
+        for (int i = 0; i < _modules.Count; i++)
+        {
+            if (_modules[i] is IDeferredNativeHookModule deferred)
+            {
+                try
+                {
+                    deferred.InstallDeferredNativeHooks();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.LogError($"[{ModInfo.Name}] Deferred install exception in {_modules[i].Id}: {ex}");
+                }
+            }
+        }
+
+        BotAnimCullOpt.SyncPresetBypassToModules();
+        Plugin.OnPostChainloaderHooksReady();
+    }
+
     private static void Tick()
     {
         CpuAffinityOpt.CaptureMainThreadOnUpdate();
+        EnsurePostChainloaderHooksInstalled();
 
         int frame = Time.frameCount;
         CurrentFrame = frame;

@@ -40,7 +40,9 @@ internal sealed unsafe class PerfectCullingFenceOpt : SingleNativeHookModule
 
     public static void Initialize(bool initialEnabled) => Instance.InitializeCore(initialEnabled);
 
-    private void InitializeCore(bool initialEnabled)
+    private void InitializeCore(bool initialEnabled) => DeferInstall(initialEnabled, InstallDeferred);
+
+    private void InstallDeferred()
     {
         Type targetType = FindTargetType();
         if (targetType == null)
@@ -50,13 +52,22 @@ internal sealed unsafe class PerfectCullingFenceOpt : SingleNativeHookModule
         }
 
         var errors = new List<string>();
-        bool ok = Il2CppLookup.TryGetDirectMethod(
+        bool ok = Il2CppLookup.TryResolveMidFunctionTarget(
             targetType,
             TargetMethodName,
             Type.EmptyTypes,
+            "PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT",
             out _,
             out IntPtr fnPtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("PerfectCullingCrossSceneGroup.UpdateSwitchQueuesMT", yieldReason);
+            return;
+        }
 
         if (!ok || fnPtr == IntPtr.Zero)
         {
@@ -66,14 +77,14 @@ internal sealed unsafe class PerfectCullingFenceOpt : SingleNativeHookModule
 
         bool installedOk = NativeSimd.perfopt_culling_fence_install((nuint)fnPtr) != 0;
         CompleteInstall(
-            initialEnabled,
+            UserEnabled,
             installedOk,
             $"UpdateSwitchQueuesMT expected 2x lock-or-rsp fences not matched at 0x{fnPtr:X}",
             logInstalled: () =>
             {
                 nuint s0 = 0, s1 = 0;
                 NativeSimd.perfopt_culling_fence_get_sites(&s0, &s1);
-                Plugin.Log?.LogInfo($"[PerfectCullingFenceOpt] Installed x86-64 TSO fence elision (site0=0x{s0:X}, site1=0x{s1:X}, Enabled={initialEnabled}).");
+                Plugin.Log?.LogInfo($"[PerfectCullingFenceOpt] Installed x86-64 TSO fence elision (site0=0x{s0:X}, site1=0x{s1:X}, Enabled={UserEnabled}).");
             });
     }
 

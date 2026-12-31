@@ -21,6 +21,7 @@ internal sealed unsafe class SimpleCcNativeGroundOpt : SingleNativeHookModule
     private int _isGroundedOffset = -1;
     private int _isAbsGroundedOffset = -1;
     private IntPtr _moveBasePtr = IntPtr.Zero;
+    private bool _cacheEnabled = true;
 
     public static SimpleCcNativeGroundOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
@@ -38,9 +39,10 @@ internal sealed unsafe class SimpleCcNativeGroundOpt : SingleNativeHookModule
 
     public bool CacheEnabled
     {
-        get => Installed && NativeSimd.perfopt_scc_ground_is_cache_enabled() != 0;
+        get => Installed ? NativeSimd.perfopt_scc_ground_is_cache_enabled() != 0 : _cacheEnabled;
         set
         {
+            _cacheEnabled = value;
             if (IsLocallyInstalled)
             {
                 NativeSimd.perfopt_scc_ground_set_cache_enabled(value ? 1 : 0);
@@ -72,18 +74,33 @@ internal sealed unsafe class SimpleCcNativeGroundOpt : SingleNativeHookModule
 
     private void InitializeCore(bool initialEnabled, bool cacheEnabled)
     {
+        _cacheEnabled = cacheEnabled;
+        DeferInstall(initialEnabled, InstallDeferred);
+    }
+
+    private void InstallDeferred()
+    {
         var errors = new List<string>();
         bool fieldsOk =
             Il2CppLookup.TryGetFieldOffset<global::SimpleCharacterController>("_isGrounded", out _isGroundedOffset, errors)
             & Il2CppLookup.TryGetFieldOffset<global::SimpleCharacterController>("_isAbsoluteGrounded", out _isAbsGroundedOffset, errors);
 
-        bool methodOk = Il2CppLookup.TryGetDirectMethod(
+        bool methodOk = Il2CppLookup.TryResolveMidFunctionTarget(
             typeof(global::SimpleCharacterController),
             nameof(global::SimpleCharacterController.Move),
             new[] { typeof(Vector3), typeof(float) },
+            "SimpleCharacterController.Move",
             out _,
             out _moveBasePtr,
+            out bool yielded,
+            out string yieldReason,
             errors);
+
+        if (yielded)
+        {
+            YieldInstall("SimpleCharacterController.Move", yieldReason);
+            return;
+        }
 
         if (!fieldsOk || !methodOk || _moveBasePtr == IntPtr.Zero)
         {
@@ -99,14 +116,14 @@ internal sealed unsafe class SimpleCcNativeGroundOpt : SingleNativeHookModule
             _isAbsGroundedOffset) != 0;
 
         CompleteInstall(
-            initialEnabled,
+            UserEnabled,
             ok,
             $"x64 signature mismatch in Move [0x{ScanStartOffset:X}..0x{ScanEndOffset:X}] (offG=0x{_isGroundedOffset:X}, offA=0x{_isAbsGroundedOffset:X})",
-            applyInitialParams: () => NativeSimd.perfopt_scc_ground_set_cache_enabled(cacheEnabled ? 1 : 0),
+            applyInitialParams: () => NativeSimd.perfopt_scc_ground_set_cache_enabled(_cacheEnabled ? 1 : 0),
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[SimpleCcNativeGroundOpt] Installed native x64 short-circuit at 0x{site:X} (Move=0x{_moveBasePtr:X}+0x{(ulong)site - (ulong)_moveBasePtr:X}, _isGrounded=+0x{_isGroundedOffset:X}, Enabled={initialEnabled}, CacheEnabled={cacheEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
+                Plugin.Log?.LogInfo($"[SimpleCcNativeGroundOpt] Installed native x64 short-circuit at 0x{site:X} (Move=0x{_moveBasePtr:X}+0x{(ulong)site - (ulong)_moveBasePtr:X}, _isGrounded=+0x{_isGroundedOffset:X}, Enabled={UserEnabled}, CacheEnabled={_cacheEnabled}, RaidArmed={PerfOptFrameDriver.IsInRaid}).");
             });
     }
 
