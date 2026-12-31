@@ -356,6 +356,27 @@ public sealed class Plugin : BasePlugin
             new ConfigDescription(
                 "Diagnostic sampler rate (0.0 = OFF, 0.0..1.0) cross-checking GroundRaycast/BotCast/OverlapCache hits against live PhysX.",
                 null, advTag));
+        ConfigEntry<bool> cfgFps3LowFix = Config.Bind("6. Diagnostics", "FixFps3OnePercentLow", true,
+            new ConfigDescription(
+                "Optional: fix console 'fps 3' 1% Low FPS counter (stuck at 0 in vanilla EFT 1.3.5) via a zero-alloc QPC sliding window without allocating the legacy graph Texture2D. Set false to unpatch completely with zero overhead."));
+        ConfigEntry<string> cfgFps3LowMode = Config.Bind("6. Diagnostics", "Fps3LowCalculationMode", "Percentile",
+            new ConfigDescription(
+                "1% Low calculation mode for 'fps 3': Percentile = 99th-percentile frametime cutoff (RTSS/FrameView standard; ignores <1% isolated micro-hitches); TailAverage = CVaR 0.99 mean of the slowest 1% frames (strict hitch detector).",
+                new AcceptableValueList<string>("Percentile", "TailAverage")));
+        ConfigEntry<float> cfgFps3LowWindowSec = Config.Bind("6. Diagnostics", "Fps3LowWindowSeconds", 5.0f,
+            new ConfigDescription(
+                "Sliding time window (seconds) for the console 'fps 3' 1% Low FPS readout.",
+                new AcceptableValueRange<float>(1.0f, 60.0f)));
+        ConfigEntry<float> cfgFps3LowIgnoreHitchSec = BindAdv("6. Diagnostics", "Fps3LowIgnoreHitchSec", 2.0f,
+            new ConfigDescription(
+                "Skip single-frame stalls longer than this threshold (seconds) so loading/Alt-Tab freezes do not pollute the 'fps 3' 1% Low window.",
+                new AcceptableValueRange<float>(0.25f, 10.0f),
+                advTag));
+        ConfigEntry<float> cfgFps3LowUpdateIntervalSec = BindAdv("6. Diagnostics", "Fps3LowUpdateIntervalSec", 0.5f,
+            new ConfigDescription(
+                "Minimum recompute interval (seconds) for the console 'fps 3' 1% Low FPS readout.",
+                new AcceptableValueRange<float>(0.1f, 2.0f),
+                advTag));
 
         static int ParseCpuPolicy(string s) => s switch
         {
@@ -485,6 +506,17 @@ public sealed class Plugin : BasePlugin
         PhysicsSyncCoalescerOpt.Initialize(cfgPhysSyncCoalesce.Value, cfgElideAiArmsSync.Value, cfgLocalArmsSyncStride.Value);
         IdleModHookCoalescerOpt.Initialize(cfgIdleModHooks.Value, false, cfgSuppressDebugNoclip.Value, cfgSuppressOrphanedDetours.Value);
         CycleMeterOpt.Initialize(cfgCycleMeter.Value, cfgShadowVerifyRate.Value);
+        FpsCounterLowFixOpt.Initialize(
+            cfgFps3LowFix.Value,
+            cfgFps3LowMode.Value,
+            cfgFps3LowWindowSec.Value,
+            cfgFps3LowIgnoreHitchSec.Value,
+            cfgFps3LowUpdateIntervalSec.Value);
+        cfgFps3LowFix.SettingChanged += (_, _) => FpsCounterLowFixOpt.Enabled = cfgFps3LowFix.Value;
+        cfgFps3LowMode.SettingChanged += (_, _) => FpsCounterLowFixOpt.CalculationMode = cfgFps3LowMode.Value;
+        cfgFps3LowWindowSec.SettingChanged += (_, _) => FpsCounterLowFixOpt.WindowSeconds = cfgFps3LowWindowSec.Value;
+        cfgFps3LowIgnoreHitchSec.SettingChanged += (_, _) => FpsCounterLowFixOpt.IgnoreHitchAboveSeconds = cfgFps3LowIgnoreHitchSec.Value;
+        cfgFps3LowUpdateIntervalSec.SettingChanged += (_, _) => FpsCounterLowFixOpt.UpdateIntervalSeconds = cfgFps3LowUpdateIntervalSec.Value;
         BotAnimCullOpt.SyncPresetBypassToModules();
 
         _registeredModules = new[]
@@ -522,7 +554,8 @@ public sealed class Plugin : BasePlugin
             VisionAsyncRayBatchOpt.Module,
             PhysicsSyncCoalescerOpt.Module,
             IdleModHookCoalescerOpt.Module,
-            CycleMeterOpt.Module
+            CycleMeterOpt.Module,
+            FpsCounterLowFixOpt.Module
         };
 
         for (int i = 0; i < _registeredModules.Length; i++)
@@ -741,7 +774,8 @@ public sealed class Plugin : BasePlugin
             vision_async_batch = VisionAsyncRayBatchOpt.Module.CaptureSnapshot(),
             phys_sync_coalescer = PhysicsSyncCoalescerOpt.Module.CaptureSnapshot(),
             idle_mod_hooks = IdleModHookCoalescerOpt.Module.CaptureSnapshot(),
-            cycle_meter = CycleMeterOpt.Module.CaptureSnapshot()
+            cycle_meter = CycleMeterOpt.Module.CaptureSnapshot(),
+            fps_counter_low_fix = FpsCounterLowFixOpt.Module.CaptureSnapshot()
         };
     }
 }

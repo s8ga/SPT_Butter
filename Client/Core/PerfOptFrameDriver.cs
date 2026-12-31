@@ -235,6 +235,7 @@ internal static unsafe class PerfOptFrameDriver
         if (IsHeadless != prevHeadless)
         {
             CpuAffinityOpt.ReapplyPolicy();
+            FpsCounterLowFixOpt.RefreshTopology();
         }
     }
 
