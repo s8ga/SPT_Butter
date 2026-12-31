@@ -19,6 +19,7 @@ internal sealed unsafe class AudioSourceCullNativeOpt : SingleNativeHookModule
     public override string Id => "audio_pos_cache";
     protected override string EnabledMutatorKey => "perfopt:AudioPosCache.Enabled";
     protected override NativeHookActivationMode ActivationMode => NativeHookActivationMode.RaidScoped;
+    protected override bool DisableInHeadless => true;
     protected override string CaveName => "AudioSourcePosCacheStub";
     protected override NativeHookHelper.NativeGetCaveFn GetCaveFn => NativeSimd.perfopt_audio_pos_hook_get_cave;
 

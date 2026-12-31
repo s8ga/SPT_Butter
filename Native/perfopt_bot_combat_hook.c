@@ -917,20 +917,36 @@ PERFOPT_API int32_t perfopt_ff_aux_hooks_install(uintptr_t shoot_base, uintptr_t
     (void)manual_upd_base;
     return 0;
 #else
-    const int32_t s_ok = ff_aux_install_one(
-        &g_ff_shoot_hook,
-        shoot_base,
-        kShootPrologue10,
-        FF_SHOOT_PROLOGUE_LEN,
-        (uintptr_t)&shoot_dispatch,
-        0);
-    const int32_t m_ok = ff_aux_install_one(
-        &g_ff_manual_hook,
-        manual_upd_base,
-        kManualUpdatePrologue13,
-        FF_MANUAL_PROLOGUE_LEN,
-        (uintptr_t)&manual_upd_should_skip,
-        1);
+    if (shoot_base == 0u && manual_upd_base == 0u) {
+        return 0;
+    }
+
+    int32_t s_ok = 1;
+    if (shoot_base != 0u) {
+        s_ok = ff_aux_install_one(
+            &g_ff_shoot_hook,
+            shoot_base,
+            kShootPrologue10,
+            FF_SHOOT_PROLOGUE_LEN,
+            (uintptr_t)&shoot_dispatch,
+            0);
+    } else if (g_ff_shoot_hook.installed) {
+        ff_aux_uninstall_one(&g_ff_shoot_hook);
+    }
+
+    int32_t m_ok = 1;
+    if (manual_upd_base != 0u) {
+        m_ok = ff_aux_install_one(
+            &g_ff_manual_hook,
+            manual_upd_base,
+            kManualUpdatePrologue13,
+            FF_MANUAL_PROLOGUE_LEN,
+            (uintptr_t)&manual_upd_should_skip,
+            1);
+    } else if (g_ff_manual_hook.installed) {
+        ff_aux_uninstall_one(&g_ff_manual_hook);
+    }
+
     if (!s_ok || !m_ok) {
         ff_aux_uninstall_one(&g_ff_manual_hook);
         ff_aux_uninstall_one(&g_ff_shoot_hook);

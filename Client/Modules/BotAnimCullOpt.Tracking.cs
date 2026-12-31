@@ -20,6 +20,8 @@ internal static unsafe partial class BotAnimCullOpt
     {
         public BotOwner Bot;
         public Player Player;
+        public GameObject PlayerGameObject;
+        public IntPtr PlayerGameObjectPtr;
         public IntPtr BotPtr;
         public IntPtr PlayerPtr;
         public Transform PlayerTransform;
@@ -64,6 +66,8 @@ internal static unsafe partial class BotAnimCullOpt
             try
             {
                 if (player.IsYourPlayer || !player.IsAI) continue;
+                GameObject go = player.gameObject;
+                if (go == null || !go.activeInHierarchy) continue;
                 var health = player.HealthController;
                 if (health == null || !health.IsAlive) continue;
             }
@@ -269,7 +273,13 @@ internal static unsafe partial class BotAnimCullOpt
         }
 
         Transform pTf = null;
-        try { pTf = player.transform; } catch { }
+        GameObject pGo = null;
+        try
+        {
+            pTf = player.transform;
+            pGo = player.gameObject;
+        }
+        catch { }
 
         ResolveAnimators(
             player,
@@ -287,6 +297,8 @@ internal static unsafe partial class BotAnimCullOpt
         {
             Bot = bot,
             Player = player,
+            PlayerGameObject = pGo,
+            PlayerGameObjectPtr = pGo != null ? pGo.Pointer : IntPtr.Zero,
             BotPtr = bot.Pointer,
             PlayerPtr = playerPtr,
             PlayerTransform = pTf,

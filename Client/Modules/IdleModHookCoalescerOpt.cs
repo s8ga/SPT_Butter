@@ -1,36 +1,29 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using BepInEx.Unity.IL2CPP;
 using EFT;
 using HarmonyLib;
 using HarmonyLib.Public.Patching;
-using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.Runtime.VersionSpecific.MethodInfo;
 using SPT_Butter.Core;
 using SPTushonka.Reflection.Patching;
-using UnityEngine;
 
 namespace SPT_Butter.Modules;
 
 /// <summary>
-/// Wave 3B.1: Suppresses idle BepInEx Reverse-PInvoke / IMGUI shells during active raids
-/// with 0-frame instant wakeup and full feature parity:
-/// - `ConfigurationManager`: suspends `ConfigurationManagerBehaviour` while `!DisplayingWindow`,
-///   invoking `ConfigurationManager.Update()` synchronously whenever `Input.anyKeyDown` or
-///   `DisplayingWindow` becomes true (F12 opens on the exact same frame).
-/// - `SPTushonka.Debugging`: suspends `NoclipCommand.LateUpdatePatch`'s `EFT.Player.LateUpdate`
-///   Harmony detour ONLY when it is the sole Postfix on `EFT.Player.LateUpdate` and
-///   `NoclipCommand._enabled == false`, cleanly re-attaching it the instant `noclip` toggles on.
+/// Wave 3B.1 / v0.32.0: Suppresses idle in-raid <c>SPTushonka.Debugging</c>
+/// <c>NoclipCommand.LateUpdatePatch</c> detours with 0-frame instant wakeup, plus opt-in
+/// (default false) 0-patch orphaned IL2CPP Harmony detour coalescing with full
+/// <c>sharedBodyGuard.Original</c> save/restore on re-patch.
+/// Never touches any component on <c>BepInEx_Manager</c> (<c>SuppressIdleConfigManager</c> retired as safe no-op).
 /// </summary>
 internal static class IdleModHookCoalescerOpt
 {
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
 
     private static volatile bool _userEnabled = true;
-    private static volatile bool _suppressConfigManager = true;
     private static volatile bool _suppressDebugNoclip = true;
-    private static volatile bool _suppressOrphanedDetours = true;
+    private static volatile bool _suppressOrphanedDetours = false;
     private static bool _lateInitDone;
 
     private static Type _cachedPatcherType;
@@ -45,15 +38,12 @@ internal static class IdleModHookCoalescerOpt
         public PropertyInfo PropGuardOriginal;
     }
 
-    // ConfigurationManager soft-reflection state
-    private static bool _cmReady;
-    private static Behaviour _cmBehaviour;
-    private static Func<bool> _cmGetDisplaying;
-    private static Action _cmUpdate;
-    private static MethodInfo _cmSetDisplayingMethod;
-    private static CmDisplayingSetPatch _cmSetPatch;
-    private static bool _cmSuppressed;
-    private static long _cmSuppressFrames;
+    private sealed class SuspendedOrphanEntry
+    {
+        public MethodPatcher Patcher;
+        public Il2CppPatcherMeta Meta;
+        public IntPtr SavedGuardOriginal;
+    }
 
     // SPTushonka.Debugging NoclipCommand soft-reflection state
     private static bool _noclipReady;
@@ -64,13 +54,14 @@ internal static class IdleModHookCoalescerOpt
     private static FieldInfo _noclipEnabledField;
     private static MethodPatcher _noclipPatcher;
     private static Il2CppPatcherMeta _noclipMeta;
+    private static IntPtr _noclipSavedGuardOriginal;
     private static bool _noclipSuspended;
     private static long _noclipSuspendCount;
     private static long _noclipRestoreCount;
 
-    // Orphaned 0-patch HarmonyX IL2CPP detour state
+    // Orphaned 0-patch HarmonyX IL2CPP detour state (opt-in, default false)
     private static readonly object _orphanLock = new();
-    private static readonly Dictionary<MethodBase, MethodPatcher> _suspendedOrphans = new();
+    private static readonly Dictionary<MethodBase, SuspendedOrphanEntry> _suspendedOrphans = new();
     private static HarmonyUpdateWrapperPatch _orphanPatch;
     private static MethodInfo _updateWrapperMethod;
     private static bool _orphanPatchHealthy;
@@ -97,15 +88,11 @@ internal static class IdleModHookCoalescerOpt
         }
     }
 
+    /// <summary>Retired no-op retained solely for legacy telemetry/config compatibility (never touches BepInEx_Manager).</summary>
     public static bool SuppressConfigManager
     {
-        get => _suppressConfigManager;
-        set
-        {
-            if (_suppressConfigManager == value) return;
-            _suppressConfigManager = value;
-            if (!value) EnsureCmEnabled(true);
-        }
+        get => false;
+        set { _ = value; }
     }
 
     public static bool SuppressDebugNoclip
@@ -132,6 +119,7 @@ internal static class IdleModHookCoalescerOpt
             }
             else if (_userEnabled && _lateInitDone)
             {
+                EnsureOrphanPatchEnabled();
                 ScanAndSuppressOrphanedDetours();
             }
         }
@@ -139,18 +127,18 @@ internal static class IdleModHookCoalescerOpt
 
     public static void Initialize(
         bool initialEnabled,
-        bool suppressConfigManager = true,
+        bool suppressConfigManager = false,
         bool suppressDebugNoclip = true,
-        bool suppressOrphanedDetours = true)
+        bool suppressOrphanedDetours = false)
     {
+        _ = suppressConfigManager; // Retired: never mutate BepInEx_Manager components even if legacy .cfg had true.
         _userEnabled = initialEnabled;
-        _suppressConfigManager = suppressConfigManager;
         _suppressDebugNoclip = suppressDebugNoclip;
         _suppressOrphanedDetours = suppressOrphanedDetours;
         _lateInitDone = false;
         _healthDetail = "deferred_until_raid";
         Plugin.Log?.LogInfo(
-            $"[IdleModHookCoalescerOpt] Initialized (Enabled={initialEnabled}, SuppressConfigManager=deferred/{suppressConfigManager}, SuppressDebugNoclip=deferred/{suppressDebugNoclip}, SuppressOrphanedDetours=deferred/{suppressOrphanedDetours}).");
+            $"[IdleModHookCoalescerOpt] Initialized (Enabled={initialEnabled}, SuppressConfigManager=retired, SuppressDebugNoclip=deferred/{suppressDebugNoclip}, SuppressOrphanedDetours=deferred/{suppressOrphanedDetours}).");
     }
 
     private static void EnsureLateInitialized()
@@ -158,63 +146,19 @@ internal static class IdleModHookCoalescerOpt
         if (_lateInitDone) return;
         _lateInitDone = true;
 
-        TryInitConfigManager();
         TryInitDebugNoclip();
-        TryInitOrphanedDetourCoalescer();
-
-        if (_userEnabled && _suppressOrphanedDetours)
+        if (_suppressOrphanedDetours)
         {
-            ScanAndSuppressOrphanedDetours();
+            EnsureOrphanPatchEnabled();
+            if (_userEnabled)
+            {
+                ScanAndSuppressOrphanedDetours();
+            }
         }
 
-        _healthDetail = $"cm={_cmReady}, noclip={_noclipReady}, orphan={_orphanPatchHealthy}";
+        _healthDetail = $"cm=retired, noclip={_noclipReady}, orphan={_orphanPatchHealthy}";
         Plugin.Log?.LogInfo(
-            $"[IdleModHookCoalescerOpt] Late-bound init (SuppressConfigManager={_cmReady}/{_suppressConfigManager}, SuppressDebugNoclip={_noclipReady}/{_suppressDebugNoclip}, SuppressOrphanedDetours={_orphanPatchHealthy}/{_suppressOrphanedDetours}, initial_orphans={_orphanSuspendCount}).");
-    }
-
-    private static void TryInitConfigManager()
-    {
-        try
-        {
-            if (!IL2CPPChainloader.Instance.Plugins.TryGetValue("com.bepis.bepinex.configurationmanager", out var pluginInfo))
-            {
-                return;
-            }
-            object cmPlugin = pluginInfo?.Instance;
-            if (cmPlugin == null) return;
-
-            Type cmType = cmPlugin.GetType();
-            PropertyInfo propDisp = cmType.GetProperty("DisplayingWindow", BindingFlags.Public | BindingFlags.Instance);
-            MethodInfo mGetDisp = propDisp?.GetGetMethod(true);
-            MethodInfo mSetDisp = propDisp?.GetSetMethod(true);
-            MethodInfo mUpdate = cmType.GetMethod("Update", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
-            Type behType = cmType.GetNestedType("ConfigurationManagerBehaviour", BindingFlags.NonPublic | BindingFlags.Public);
-            if (mGetDisp == null || mUpdate == null || behType == null) return;
-
-            Type utilsType = typeof(IL2CPPChainloader).Assembly.GetType("BepInEx.Unity.IL2CPP.Utils.Il2CppUtils");
-            FieldInfo mgrGoField = utilsType?.GetField("managerGo", BindingFlags.NonPublic | BindingFlags.Static);
-            GameObject mgrGo = mgrGoField?.GetValue(null) as GameObject;
-            UnityEngine.Component comp = (mgrGo != null && mgrGo.Pointer != IntPtr.Zero)
-                ? mgrGo.GetComponent(Il2CppType.From(behType))
-                : null;
-            _cmBehaviour = comp?.TryCast<Behaviour>();
-            if (_cmBehaviour == null || _cmBehaviour.Pointer == IntPtr.Zero) return;
-
-            _cmGetDisplaying = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), cmPlugin, mGetDisp);
-            _cmUpdate = (Action)Delegate.CreateDelegate(typeof(Action), cmPlugin, mUpdate);
-
-            if (mSetDisp != null)
-            {
-                _cmSetDisplayingMethod = mSetDisp;
-                PatchHelper.TryEnable(ref _cmSetPatch, "idle_mod_hooks", out _);
-            }
-            _cmReady = true;
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log?.LogDebug($"[IdleModHookCoalescerOpt] ConfigManager init skipped: {ex.Message}");
-            _cmReady = false;
-        }
+            $"[IdleModHookCoalescerOpt] Late-bound init (SuppressConfigManager=retired, SuppressDebugNoclip={_noclipReady}/{_suppressDebugNoclip}, SuppressOrphanedDetours={_orphanPatchHealthy}/{_suppressOrphanedDetours}, initial_orphans={_orphanSuspendCount}).");
     }
 
     private static void TryInitDebugNoclip()
@@ -297,20 +241,6 @@ internal static class IdleModHookCoalescerOpt
         }
     }
 
-    private sealed class CmDisplayingSetPatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod() => _cmSetDisplayingMethod;
-
-        [PatchPostfix]
-        private static void Postfix(bool value)
-        {
-            if (value && _cmSuppressed)
-            {
-                EnsureCmEnabled(true);
-            }
-        }
-    }
-
     private sealed class NoclipTogglePatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod() => _noclipToggleMethod;
@@ -322,30 +252,6 @@ internal static class IdleModHookCoalescerOpt
             {
                 RestoreNoclipDetour();
             }
-        }
-    }
-
-    private static void EnsureCmEnabled(bool enabled)
-    {
-        if (!_cmReady || _cmBehaviour == null || _cmBehaviour.Pointer == IntPtr.Zero)
-        {
-            _cmReady = false;
-            _cmSuppressed = false;
-            return;
-        }
-        try
-        {
-            if (_cmBehaviour.enabled != enabled)
-            {
-                _cmBehaviour.enabled = enabled;
-            }
-            _cmSuppressed = !enabled;
-        }
-        catch
-        {
-            _cmBehaviour = null;
-            _cmReady = false;
-            _cmSuppressed = false;
         }
     }
 
@@ -389,8 +295,9 @@ internal static class IdleModHookCoalescerOpt
         return true;
     }
 
-    private static bool TryDetachIl2CppDetour(MethodPatcher patcher, Il2CppPatcherMeta meta)
+    private static bool TryDetachIl2CppDetour(MethodPatcher patcher, Il2CppPatcherMeta meta, out IntPtr savedGuardOriginal)
     {
+        savedGuardOriginal = IntPtr.Zero;
         if (patcher == null || meta == null) return false;
         if (meta.FieldNativeDetour.GetValue(patcher) is not IDisposable detour)
         {
@@ -406,22 +313,52 @@ internal static class IdleModHookCoalescerOpt
         if (meta.FieldSharedBodyGuard != null && meta.PropGuardOriginal != null)
         {
             object guard = meta.FieldSharedBodyGuard.GetValue(patcher);
-            if (guard != null) meta.PropGuardOriginal.SetValue(guard, IntPtr.Zero);
+            if (guard != null)
+            {
+                if (meta.PropGuardOriginal.GetValue(guard) is IntPtr prevOrig)
+                {
+                    savedGuardOriginal = prevOrig;
+                }
+                meta.PropGuardOriginal.SetValue(guard, IntPtr.Zero);
+            }
         }
         detour.Dispose();
         meta.FieldNativeDetour.SetValue(patcher, null);
         return true;
     }
 
-    private static bool TryReattachIl2CppDetour(MethodPatcher patcher)
+    private static bool TryReattachIl2CppDetour(MethodPatcher patcher, Il2CppPatcherMeta meta, IntPtr savedGuardOriginal)
     {
         if (patcher == null) return false;
         patcher.DetourTo(null);
+        if (meta?.FieldSharedBodyGuard != null && meta.PropGuardOriginal != null)
+        {
+            try
+            {
+                object guard = meta.FieldSharedBodyGuard.GetValue(patcher);
+                if (guard != null
+                    && meta.PropGuardOriginal.GetValue(guard) is IntPtr curOrig
+                    && curOrig == IntPtr.Zero)
+                {
+                    IntPtr fallback = savedGuardOriginal;
+                    if (fallback == IntPtr.Zero && meta.FieldOrigNativeInfo.GetValue(patcher) is INativeMethodInfoStruct origInfo)
+                    {
+                        fallback = origInfo.MethodPointer;
+                    }
+                    if (fallback != IntPtr.Zero)
+                    {
+                        meta.PropGuardOriginal.SetValue(guard, fallback);
+                    }
+                }
+            }
+            catch { }
+        }
         return true;
     }
 
-    private static void TryInitOrphanedDetourCoalescer()
+    private static void EnsureOrphanPatchEnabled()
     {
+        if (_orphanPatchHealthy) return;
         try
         {
             Type patchFunctionsType = typeof(Harmony).Assembly.GetType("HarmonyLib.PatchFunctions");
@@ -504,9 +441,14 @@ internal static class IdleModHookCoalescerOpt
             lock (_orphanLock)
             {
                 if (_suspendedOrphans.ContainsKey(original)) return;
-                if (TryDetachIl2CppDetour(patcher, meta))
+                if (TryDetachIl2CppDetour(patcher, meta, out IntPtr savedGuard))
                 {
-                    _suspendedOrphans[original] = patcher;
+                    _suspendedOrphans[original] = new SuspendedOrphanEntry
+                    {
+                        Patcher = patcher,
+                        Meta = meta,
+                        SavedGuardOriginal = savedGuard
+                    };
                     _orphanSuspendCount++;
                     detached = true;
                 }
@@ -522,21 +464,44 @@ internal static class IdleModHookCoalescerOpt
         }
     }
 
+    private static void RestoreOrphanedDetour(MethodBase original)
+    {
+        if (original == null) return;
+        SuspendedOrphanEntry entry;
+        lock (_orphanLock)
+        {
+            if (!_suspendedOrphans.TryGetValue(original, out entry)) return;
+            _suspendedOrphans.Remove(original);
+        }
+
+        try
+        {
+            if (TryReattachIl2CppDetour(entry.Patcher, entry.Meta, entry.SavedGuardOriginal))
+            {
+                _orphanRestoreCount++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log?.LogWarning($"[IdleModHookCoalescerOpt] RestoreOrphanedDetour({original.Name}) failed: {ex.Message}");
+        }
+    }
+
     private static void RestoreAllOrphanedDetours()
     {
-        List<KeyValuePair<MethodBase, MethodPatcher>> snapshot;
+        List<KeyValuePair<MethodBase, SuspendedOrphanEntry>> snapshot;
         lock (_orphanLock)
         {
             if (_suspendedOrphans.Count == 0) return;
-            snapshot = new List<KeyValuePair<MethodBase, MethodPatcher>>(_suspendedOrphans);
+            snapshot = new List<KeyValuePair<MethodBase, SuspendedOrphanEntry>>(_suspendedOrphans);
             _suspendedOrphans.Clear();
         }
 
-        foreach (KeyValuePair<MethodBase, MethodPatcher> kv in snapshot)
+        foreach (KeyValuePair<MethodBase, SuspendedOrphanEntry> kv in snapshot)
         {
             try
             {
-                if (TryReattachIl2CppDetour(kv.Value))
+                if (TryReattachIl2CppDetour(kv.Value.Patcher, kv.Value.Meta, kv.Value.SavedGuardOriginal))
                 {
                     _orphanRestoreCount++;
                 }
@@ -557,10 +522,7 @@ internal static class IdleModHookCoalescerOpt
         {
             if (original != null && HasAnyPatchInfo(patchInfo))
             {
-                lock (_orphanLock)
-                {
-                    _suspendedOrphans.Remove(original);
-                }
+                RestoreOrphanedDetour(original);
             }
         }
 
@@ -586,8 +548,9 @@ internal static class IdleModHookCoalescerOpt
         }
         try
         {
-            if (TryDetachIl2CppDetour(_noclipPatcher, _noclipMeta))
+            if (TryDetachIl2CppDetour(_noclipPatcher, _noclipMeta, out IntPtr savedGuard))
             {
+                _noclipSavedGuardOriginal = savedGuard;
                 _noclipSuspended = true;
                 _noclipSuspendCount++;
             }
@@ -604,7 +567,8 @@ internal static class IdleModHookCoalescerOpt
         if (!_noclipSuspended || _noclipPatcher == null) return;
         try
         {
-            TryReattachIl2CppDetour(_noclipPatcher);
+            TryReattachIl2CppDetour(_noclipPatcher, _noclipMeta, _noclipSavedGuardOriginal);
+            _noclipSavedGuardOriginal = IntPtr.Zero;
             _noclipSuspended = false;
             _noclipRestoreCount++;
         }
@@ -620,36 +584,6 @@ internal static class IdleModHookCoalescerOpt
         if (PerfOptFrameDriver.IsHeadless) return;
 
         EnsureLateInitialized();
-
-        if (_cmReady)
-        {
-            bool wantSuppressCm = _userEnabled && _suppressConfigManager && !_cmGetDisplaying();
-            if (wantSuppressCm)
-            {
-                if (Input.anyKeyDown)
-                {
-                    try { _cmUpdate(); } catch { }
-                    if (_cmGetDisplaying())
-                    {
-                        EnsureCmEnabled(true);
-                    }
-                    else
-                    {
-                        EnsureCmEnabled(false);
-                        if (_cmSuppressed) _cmSuppressFrames++;
-                    }
-                }
-                else
-                {
-                    EnsureCmEnabled(false);
-                    if (_cmSuppressed) _cmSuppressFrames++;
-                }
-            }
-            else
-            {
-                EnsureCmEnabled(true);
-            }
-        }
 
         if (_noclipReady)
         {
@@ -667,18 +601,16 @@ internal static class IdleModHookCoalescerOpt
 
     private static void RestoreAll()
     {
-        EnsureCmEnabled(true);
         RestoreNoclipDetour();
         RestoreAllOrphanedDetours();
     }
 
-    public static void OnRaidExit() => EnsureCmEnabled(true);
+    public static void OnRaidExit() { }
 
     public static void Shutdown()
     {
         _userEnabled = false;
         RestoreAll();
-        PatchHelper.SafeDisable(ref _cmSetPatch);
         PatchHelper.SafeDisable(ref _noclipTogglePatch);
         PatchHelper.SafeDisable(ref _orphanPatch);
     }
@@ -712,10 +644,9 @@ internal static class IdleModHookCoalescerOpt
             {
                 enabled = Enabled,
                 healthy = true,
-                cm_ready = _cmReady,
-                suppress_cm = SuppressConfigManager,
-                cm_suppressed_now = _cmSuppressed,
-                cm_suppressed_frames = _cmSuppressFrames,
+                cm_ready = false,
+                suppress_cm = false,
+                cm_retired = true,
                 noclip_ready = _noclipReady,
                 suppress_noclip = SuppressDebugNoclip,
                 noclip_suspended_now = _noclipSuspended,

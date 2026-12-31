@@ -451,6 +451,7 @@ PERFOPT_API int32_t perfopt_cover_hook_install(
     uintptr_t klass_bot_cover_info,
     const int32_t* offs13);
 PERFOPT_API void perfopt_cover_hook_set_enabled(int32_t enabled);
+PERFOPT_API void perfopt_cover_hook_set_headless_mode(int32_t headless);
 PERFOPT_API void perfopt_cover_hook_set_max_per_frame(int32_t max_per_frame);
 PERFOPT_API int32_t perfopt_cover_hook_get_max_per_frame(void);
 PERFOPT_API void perfopt_cover_hook_set_budget_us(int32_t budget_us);

@@ -189,7 +189,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     public static void OnRaidUpdate(int frame)
     {
-        if (!_raidActive || !_userEnabled || PerfOptFrameDriver.IsHeadless) return;
+        if (!_raidActive || !_userEnabled) return;
 
         _raidUpdateFrames++;
         if (_autoSyncDisabled && !_watchdogTripped && _raidUpdateFrames >= 3 && _phaseSyncCount == _raidPhaseSyncsAtEnter)
@@ -208,7 +208,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             return;
         }
 
-        if (_armsSyncInstalled)
+        if (_armsSyncInstalled && !PerfOptFrameDriver.IsHeadless)
         {
             bool canElideUnclipped = _autoSyncDisabled
                 && !_watchdogTripped
@@ -267,7 +267,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     private static void ApplyRuntimeState()
     {
-        bool wantDisableAutoSync = _raidActive && _userEnabled && _loopInjected && !_watchdogTripped && !PerfOptFrameDriver.IsHeadless;
+        bool wantDisableAutoSync = _raidActive && _userEnabled && _loopInjected && !_watchdogTripped;
         if (wantDisableAutoSync)
         {
             if (!_autoSyncDisabled)
@@ -311,14 +311,14 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     private static void OnEarlyUpdateSync()
     {
-        if (!_raidActive || !_userEnabled || PerfOptFrameDriver.IsHeadless) return;
+        if (!_raidActive || !_userEnabled) return;
         uint curEpoch = NativeSimd.perfopt_get_fixed_update_epoch();
         if (!_syncedOnceThisRaid || curEpoch != _lastSyncedFixedEpoch)
         {
             _syncedOnceThisRaid = true;
             _lastSyncedFixedEpoch = curEpoch;
             Physics.SyncTransforms();
-            if (_armsSyncInstalled)
+            if (_armsSyncInstalled && !PerfOptFrameDriver.IsHeadless)
             {
                 NativeSimd.perfopt_arms_sync_elide_notify_manual_sync((uint)Time.frameCount);
             }
@@ -328,14 +328,14 @@ internal static unsafe class PhysicsSyncCoalescerOpt
 
     private static void PreShotSyncGuard()
     {
-        if (!_raidActive || !_userEnabled || PerfOptFrameDriver.IsHeadless) return;
+        if (!_raidActive || !_userEnabled) return;
         int frame = Time.frameCount;
         if (frame != _lastShotSyncFrame)
         {
             _lastShotSyncFrame = frame;
             _shotSyncsThisFrame = 1;
             Physics.SyncTransforms();
-            if (_armsSyncInstalled) NativeSimd.perfopt_arms_sync_elide_notify_manual_sync((uint)frame);
+            if (_armsSyncInstalled && !PerfOptFrameDriver.IsHeadless) NativeSimd.perfopt_arms_sync_elide_notify_manual_sync((uint)frame);
             _shotSyncCount++;
             return;
         }
@@ -343,7 +343,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         {
             _shotSyncsThisFrame++;
             Physics.SyncTransforms();
-            if (_armsSyncInstalled) NativeSimd.perfopt_arms_sync_elide_notify_manual_sync((uint)frame);
+            if (_armsSyncInstalled && !PerfOptFrameDriver.IsHeadless) NativeSimd.perfopt_arms_sync_elide_notify_manual_sync((uint)frame);
             _shotSyncCount++;
         }
     }
@@ -621,6 +621,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         public bool Enabled { get => PhysicsSyncCoalescerOpt.Enabled; set => PhysicsSyncCoalescerOpt.Enabled = value; }
         public bool IsHealthy => PhysicsSyncCoalescerOpt.IsHealthy;
         public string HealthDetail => PhysicsSyncCoalescerOpt.HealthDetail;
+        public int ActiveNativeHookCount => _armsSyncInstalled ? 1 : 0;
         public void SetRaidActive(bool inRaid) => PhysicsSyncCoalescerOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsSyncCoalescerOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) => PhysicsSyncCoalescerOpt.OnRaidUpdate(frame);

@@ -93,6 +93,7 @@ internal static class ArmorLogOpt
         public bool Enabled { get => ArmorLogOpt.Enabled; set => ArmorLogOpt.Enabled = value; }
         public bool IsHealthy => ArmorLogOpt.IsHealthy;
         public string HealthDetail => ArmorLogOpt.HealthDetail;
+        public int ActiveNativeHookCount => _installed ? 1 : 0;
         public void SetRaidActive(bool inRaid) => ArmorLogOpt.SetRaidActive(inRaid);
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() { }

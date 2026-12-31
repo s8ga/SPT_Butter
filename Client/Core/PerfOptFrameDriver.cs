@@ -1,14 +1,24 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
+using HarmonyLib;
 using Il2CppInterop.Runtime.Injection;
 using SPT_Butter.Interop;
 using SPT_Butter.Modules;
 using UnityEngine;
 
 namespace SPT_Butter.Core;
+
+internal enum RaidTopology
+{
+    SinglePlayer = 0,
+    FikaHost = 1,
+    FikaClient = 2,
+    FikaHeadless = 3
+}
 
 /// <summary>
 /// Single persistent IL2CPP MonoBehaviour frame driver decoupling Unity raid lifecycle
@@ -23,7 +33,7 @@ internal static unsafe class PerfOptFrameDriver
     private static int _cachedPtrOff = Il2CppLookup.FallbackCachedPtrOffset;
     private static GameWorld _cachedGw;
     private static IntPtr _lastGameWorldPtr;
-    private static bool _lastGameWorldIsHideout;
+    private static bool _lastGameWorldIsNonRaid;
     private static Player _cachedMainPlayer;
     private static IntPtr _cachedMainPlayerPtr;
     private static Camera _cachedCam;
@@ -41,10 +51,19 @@ internal static unsafe class PerfOptFrameDriver
     private static int _nextRefRefreshFrame = -1000;
     private static bool _wasInRaid;
 
+    private static bool _fikaReflectionChecked;
+    private static bool _fikaTypeFound;
+    private static Func<bool> _fikaGetIsHeadless;
+    private static Func<bool> _fikaGetIsServer;
+    private static Func<bool> _fikaGetIsClient;
+
     public static IReadOnlyList<IPerfOptModule> Modules => _modules;
     public static int CurrentFrame { get; private set; }
     public static bool IsInRaid { get; private set; }
     public static bool IsHeadless { get; private set; }
+    public static bool IsFikaLoaded { get; private set; }
+    public static RaidTopology Topology { get; private set; } = RaidTopology.SinglePlayer;
+    public static bool HasRemoteHumanPeers { get; internal set; }
     public static nuint LocalPlayerPtr { get; private set; }
     public static IntPtr GameWorldPtr => _lastGameWorldPtr;
     public static Camera MainCamera { get; private set; }
@@ -64,8 +83,7 @@ internal static unsafe class PerfOptFrameDriver
         _modules.AddRange(modules);
         _cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
         Il2CppLookup.TryGetFieldOffset<OpticCameraManagerRs>("_CurrentOpticSight_k__BackingField", out _offOpticCurSight, null);
-        IsHeadless = Application.isBatchMode
-            || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;
+        RefreshFikaTopology();
         try { NativeSimd.perfopt_driver_reset_clock(); } catch { }
 
         if (!ClassInjector.IsTypeRegisteredInIl2Cpp<DriverBehaviour>())
@@ -99,6 +117,8 @@ internal static unsafe class PerfOptFrameDriver
     public static void Shutdown()
     {
         IsInRaid = false;
+        HasRemoteHumanPeers = false;
+        BotLateTickNativeOpt.SetRemotePeersActive(false);
         LocalPlayerPtr = 0;
         MainCamera = null;
         HasCamera = false;
@@ -124,11 +144,105 @@ internal static unsafe class PerfOptFrameDriver
         _modules.Clear();
     }
 
+    private static void EnsureFikaReflection()
+    {
+        if (_fikaReflectionChecked) return;
+        _fikaReflectionChecked = true;
+        try
+        {
+            Type utilsType = AccessTools.TypeByName("Fika.Core.Main.Utils.FikaBackendUtils");
+            if (utilsType == null)
+            {
+                var asms = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < asms.Length; i++)
+                {
+                    if (string.Equals(asms[i].GetName().Name, "Fika.Core", StringComparison.OrdinalIgnoreCase))
+                    {
+                        utilsType = asms[i].GetType("Fika.Core.Main.Utils.FikaBackendUtils", false);
+                        break;
+                    }
+                }
+            }
+            if (utilsType == null) return;
+
+            _fikaTypeFound = true;
+            _fikaGetIsHeadless = BindStaticBoolGetter(utilsType, "IsHeadless");
+            _fikaGetIsServer = BindStaticBoolGetter(utilsType, "IsServer");
+            _fikaGetIsClient = BindStaticBoolGetter(utilsType, "IsClient");
+        }
+        catch { }
+    }
+
+    private static Func<bool> BindStaticBoolGetter(Type type, string propertyName)
+    {
+        try
+        {
+            PropertyInfo prop = type.GetProperty(propertyName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo getter = prop?.GetGetMethod(true);
+            if (getter != null && getter.ReturnType == typeof(bool) && getter.GetParameters().Length == 0)
+            {
+                return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool SafeInvokeBool(Func<bool> fn)
+    {
+        if (fn == null) return false;
+        try { return fn(); }
+        catch { return false; }
+    }
+
+    internal static void RefreshFikaTopology()
+    {
+        EnsureFikaReflection();
+        bool fikaHeadless = SafeInvokeBool(_fikaGetIsHeadless);
+        bool fikaServer = SafeInvokeBool(_fikaGetIsServer);
+        bool fikaClient = SafeInvokeBool(_fikaGetIsClient);
+
+        IsFikaLoaded = Il2CppLookup.IsPluginLoaded("com.fika.core") || _fikaTypeFound;
+        bool headless = Application.isBatchMode
+            || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null
+            || Il2CppLookup.IsPluginLoaded("com.fika.headless")
+            || fikaHeadless;
+        IsHeadless = headless;
+
+        if (headless)
+        {
+            Topology = RaidTopology.FikaHeadless;
+        }
+        else if (fikaServer)
+        {
+            Topology = RaidTopology.FikaHost;
+        }
+        else if (fikaClient)
+        {
+            Topology = RaidTopology.FikaClient;
+        }
+        else
+        {
+            Topology = RaidTopology.SinglePlayer;
+        }
+    }
+
+    private static void LogRaidEnterBanner()
+    {
+        Plugin.GetPatchCounts(out int activeModules, out _, out int nativeHooks, out int harmonyPatches);
+        string[] yieldedDetails = Il2CppLookup.GetYieldedSubHookDetails();
+        string yieldedStr = yieldedDetails.Length == 0 ? "none" : string.Join("; ", yieldedDetails);
+        string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
+        string detectedStr = detectedMods.Length == 0 ? "none" : string.Join("; ", detectedMods);
+        Plugin.Log?.LogInfo(
+            $"[SPT_Butter] Topology={Topology} | Preset={BotAnimCullOpt.ActivePresetName} | ActiveModules={activeModules}/{_modules.Count} | AppliedPatches={nativeHooks + harmonyPatches} (Native={nativeHooks}, Harmony={harmonyPatches}) | DetectedMods=[{detectedStr}] | YieldedSubHooks=[{yieldedStr}]");
+    }
+
     private static void ClearCachedPointers()
     {
         _cachedGw = null;
         _lastGameWorldPtr = IntPtr.Zero;
-        _lastGameWorldIsHideout = false;
+        _lastGameWorldIsNonRaid = false;
         _cachedMainPlayer = null;
         _cachedMainPlayerPtr = IntPtr.Zero;
         _cachedCam = null;
@@ -184,7 +298,8 @@ internal static unsafe class PerfOptFrameDriver
             {
                 _cachedGw = gw;
                 _lastGameWorldPtr = gw.Pointer;
-                _lastGameWorldIsHideout = gw.TryCast<HideoutGameWorld>() != null;
+                _lastGameWorldIsNonRaid = gw.TryCast<HideoutGameWorld>() != null
+                    || gw.TryCast<global::NarrateGameWorld>() != null;
                 _cachedMainPlayer = null;
                 _cachedMainPlayerPtr = IntPtr.Zero;
             }
@@ -192,12 +307,17 @@ internal static unsafe class PerfOptFrameDriver
         }
 
         bool inRaid = false;
-        if (gw != null && _lastGameWorldPtr != IntPtr.Zero && !_lastGameWorldIsHideout)
+        if (gw != null && _lastGameWorldPtr != IntPtr.Zero && !_lastGameWorldIsNonRaid)
         {
             if (!IsUnityObjAlive(_cachedMainPlayer, _cachedMainPlayerPtr))
             {
-                _cachedMainPlayer = gw.MainPlayer;
-                _cachedMainPlayerPtr = _cachedMainPlayer != null ? _cachedMainPlayer.Pointer : IntPtr.Zero;
+                Player mp = gw.MainPlayer;
+                if (mp != null && (mp.TryCast<HideoutPlayer>() != null || mp.TryCast<NarratePlayer>() != null))
+                {
+                    mp = null;
+                }
+                _cachedMainPlayer = mp;
+                _cachedMainPlayerPtr = mp != null ? mp.Pointer : IntPtr.Zero;
             }
             inRaid = _cachedMainPlayerPtr != IntPtr.Zero
                 || Singleton<IBotGame>.Instantiated
@@ -207,6 +327,8 @@ internal static unsafe class PerfOptFrameDriver
         if (_wasInRaid && !inRaid)
         {
             IsInRaid = false;
+            HasRemoteHumanPeers = false;
+            BotLateTickNativeOpt.SetRemotePeersActive(false);
             LocalPlayerPtr = 0;
             MainCamera = null;
             HasCamera = false;
@@ -252,9 +374,11 @@ internal static unsafe class PerfOptFrameDriver
         {
             _wasInRaid = true;
             IsInRaid = true;
+            RefreshFikaTopology();
             NativeSimd.perfopt_driver_reset_clock();
             SetNativeHooksRaidActive(true);
             CycleMeterOpt.OnRaidEnter();
+            LogRaidEnterBanner();
         }
 
         nuint lp = (nuint)_cachedMainPlayerPtr;
@@ -361,7 +485,9 @@ internal static unsafe class PerfOptFrameDriver
             OpticPxScale = 0.0f;
         }
 
-        uint dtUs = (uint)Math.Clamp((int)(Time.deltaTime * 1_000_000.0f + 0.5f), 250, 100_000);
+        uint dtUs = Time.timeScale <= 1e-4f
+            ? 0u
+            : (uint)Math.Clamp((int)(Time.deltaTime * 1_000_000.0f + 0.5f), 250, 100_000);
         // Single [SuppressGCTransition] native transition publishing the frame epoch & monotonic wall-clock delta.
         NativeSimd.perfopt_driver_begin_frame_ex(frame, dtUs);
         for (int i = 0; i < _modules.Count; i++)
@@ -372,7 +498,7 @@ internal static unsafe class PerfOptFrameDriver
 
     internal static void OnFixedUpdate()
     {
-        if (IsInRaid && !IsHeadless)
+        if (IsInRaid)
         {
             NativeSimd.perfopt_notify_fixed_update_step();
         }

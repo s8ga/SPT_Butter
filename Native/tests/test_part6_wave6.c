@@ -83,6 +83,7 @@ extern void perfopt_armor_log_hook_uninstall(void);
 
 extern void perfopt_driver_begin_frame_ex(int32_t unity_frame, uint32_t dt_us);
 extern void perfopt_driver_reset_clock(void);
+extern uint64_t perfopt_driver_get_clock_us(void);
 
 static int g_pdata_rf_found = 0;
 static int g_pdata_caller_seen = 0;
@@ -620,6 +621,35 @@ int perfopt_run_part6_wave6(void) {
         }
         printf("W6_ARMOR_LOG_FAILS=%d\n", d_fails);
         fails += d_fails;
+    }
+
+    /* --- Test 5 (v0.32.0): Pause clock freeze (dt_us == 0u) and clean resume --- */
+    {
+        int p_fails = 0;
+        perfopt_driver_reset_clock();
+        perfopt_driver_begin_frame_ex(1, 10000u);
+        uint64_t t1 = perfopt_driver_get_clock_us();
+        /* Paused frames (Time.timeScale == 0 => dt_us == 0u) must NOT advance wall clock */
+        for (int f = 2; f <= 20; ++f) {
+            perfopt_driver_begin_frame_ex(f, 0u);
+        }
+        uint64_t t_paused = perfopt_driver_get_clock_us();
+        if (t_paused != t1) {
+            printf("W6_PAUSE_CLOCK_FAIL: expected frozen clock=%llu got=%llu\n",
+                (unsigned long long)t1, (unsigned long long)t_paused);
+            p_fails++;
+        }
+        /* Resume with dt_us=5000u must advance clock normally */
+        perfopt_driver_begin_frame_ex(21, 5000u);
+        uint64_t t_resumed = perfopt_driver_get_clock_us();
+        if (t_resumed != t1 + 5000ULL) {
+            printf("W6_PAUSE_CLOCK_FAIL: expected resumed clock=%llu got=%llu\n",
+                (unsigned long long)(t1 + 5000ULL), (unsigned long long)t_resumed);
+            p_fails++;
+        }
+        perfopt_driver_reset_clock();
+        printf("W6_PAUSE_CLOCK_FAILS=%d\n", p_fails);
+        fails += p_fails;
     }
 
     return fails;

@@ -349,9 +349,36 @@ internal static unsafe class BotsControllerOpt
             _delinqInstalled = NativeSimd.perfopt_hostility_delinq_install((nuint)fnHostility, containsTarget) != 0;
         }
 
-        Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "AddEnemyAction", out _, out IntPtr fnAddEnemy, null);
-        Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "RemoveEnemyAction", out _, out IntPtr fnRemEnemy, null);
-        Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "NeutralsToAdd", out _, out IntPtr fnNeutrals, null);
+        IntPtr fnAddEnemy = IntPtr.Zero;
+        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "AddEnemyAction", null, out string addEnemyOwners))
+        {
+            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.AddEnemyAction", addEnemyOwners);
+        }
+        else
+        {
+            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "AddEnemyAction", out _, out fnAddEnemy, null);
+        }
+
+        IntPtr fnRemEnemy = IntPtr.Zero;
+        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "RemoveEnemyAction", null, out string remEnemyOwners))
+        {
+            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.RemoveEnemyAction", remEnemyOwners);
+        }
+        else
+        {
+            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "RemoveEnemyAction", out _, out fnRemEnemy, null);
+        }
+
+        IntPtr fnNeutrals = IntPtr.Zero;
+        if (Il2CppLookup.IsHarmonyPatched(typeof(global::BotGroupHostility), "NeutralsToAdd", null, out string neutralsOwners))
+        {
+            Il2CppLookup.RecordYieldedSubHook("BotGroupHostility.NeutralsToAdd", neutralsOwners);
+        }
+        else
+        {
+            Il2CppLookup.TryGetUniqueDirectMethodByName(typeof(global::BotGroupHostility), "NeutralsToAdd", out _, out fnNeutrals, null);
+        }
+
         _eventMask = NativeSimd.perfopt_hostility_event_hooks_install((nuint)fnAddEnemy, (nuint)fnRemEnemy, (nuint)fnNeutrals);
     }
 
@@ -410,6 +437,9 @@ internal static unsafe class BotsControllerOpt
         public bool Enabled { get => BotsControllerOpt.Enabled; set => BotsControllerOpt.Enabled = value; }
         public bool IsHealthy => BotsControllerOpt.IsHealthy;
         public string HealthDetail => BotsControllerOpt.HealthDetail;
+        public int ActiveNativeHookCount =>
+            (_updateInstalled ? 1 : 0) + (_hostilityInstalled ? 1 : 0) + (_delinqInstalled ? 1 : 0)
+            + System.Numerics.BitOperations.PopCount((uint)_eventMask);
         public void SetRaidActive(bool inRaid) => BotsControllerOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => BotsControllerOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) { }

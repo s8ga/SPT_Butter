@@ -18,6 +18,9 @@ internal interface IPerfOptModule
     /// <summary>Human-readable diagnostic reason ("ok" when healthy) preserved across upgrades.</summary>
     string HealthDetail { get; }
 
+    /// <summary>Number of currently installed native x64 hooks/patches owned by this module (0 for managed-only modules).</summary>
+    int ActiveNativeHookCount => 0;
+
     /// <summary>Invoked once per frame by `PerfOptFrameDriver` while inside an active non-Hideout raid.</summary>
     void OnRaidUpdate(int frame);
 

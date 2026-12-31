@@ -20,6 +20,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
 
     private bool _installed;
     private volatile bool _userEnabled = true;
+    private volatile bool _presetBypass;
     private volatile bool _filterAiArms = true;
     private uint _midStrideMask = 3u;
     private uint _farStrideMask = 7u;
@@ -33,19 +34,34 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
     public bool Installed => _installed && NativeSimd.perfopt_unity_anim_filter_is_installed() != 0;
     public bool IsHealthy => Installed;
     public string HealthDetail => _healthDetail;
+    public int ActiveNativeHookCount => Installed ? 2 : 0;
 
-    public static bool IsActiveForSync => Instance._installed && Instance._userEnabled;
+    public static bool IsActiveForSync => Instance._installed && Instance._userEnabled && !Instance._presetBypass;
 
     public bool Enabled
     {
-        get => Installed && _userEnabled;
+        get => Installed && _userEnabled && !_presetBypass;
         set
         {
             _userEnabled = value;
             if (_installed)
             {
-                NativeSimd.perfopt_unity_anim_filter_set_enabled(value ? 1 : 0);
+                bool active = value && !_presetBypass;
+                NativeSimd.perfopt_unity_anim_filter_set_enabled(active ? 1 : 0);
+                if (!active) NativeSimd.perfopt_unity_anim_filter_clear_bots();
             }
+        }
+    }
+
+    internal void SetPresetBypass(bool bypass)
+    {
+        if (_presetBypass == bypass) return;
+        _presetBypass = bypass;
+        if (_installed)
+        {
+            bool active = _userEnabled && !_presetBypass;
+            NativeSimd.perfopt_unity_anim_filter_set_enabled(active ? 1 : 0);
+            if (!active) NativeSimd.perfopt_unity_anim_filter_clear_bots();
         }
     }
 
@@ -129,7 +145,7 @@ internal sealed unsafe class UnityAnimFilterOpt : IPerfOptModule, IRaidScopedHoo
         NativeSimd.perfopt_unity_anim_filter_set_stride_masks(_midStrideMask, _farStrideMask);
         NativeSimd.perfopt_unity_anim_filter_set_visible_period_us(_visiblePeriodUs);
         NativeSimd.perfopt_unity_anim_filter_set_ignore_hw_visible(_ignoreShadowHwVis ? 1 : 0);
-        NativeSimd.perfopt_unity_anim_filter_set_enabled(_userEnabled ? 1 : 0);
+        NativeSimd.perfopt_unity_anim_filter_set_enabled((_userEnabled && !_presetBypass) ? 1 : 0);
         NativeSimd.perfopt_unity_anim_filter_set_raid_active(PerfOptFrameDriver.IsInRaid ? 1 : 0);
         RegisterCodeCaves();
 

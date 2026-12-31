@@ -342,6 +342,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         public bool Enabled { get => VisionAsyncRayBatchOpt.Enabled; set => VisionAsyncRayBatchOpt.Enabled = value; }
         public bool IsHealthy => VisionAsyncRayBatchOpt.IsHealthy;
         public string HealthDetail => VisionAsyncRayBatchOpt.HealthDetail;
+        public int ActiveNativeHookCount => _installed ? 1 : 0;
         public void SetRaidActive(bool inRaid) => VisionAsyncRayBatchOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => VisionAsyncRayBatchOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) => VisionAsyncRayBatchOpt.OnRaidUpdate(frame);

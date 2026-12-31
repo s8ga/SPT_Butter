@@ -136,6 +136,7 @@ internal static unsafe class UnityLightCullOpt
         public bool Enabled { get => UnityLightCullOpt.Enabled; set => UnityLightCullOpt.Enabled = value; }
         public bool IsHealthy => UnityLightCullOpt.IsHealthy;
         public string HealthDetail => UnityLightCullOpt.HealthDetail;
+        public int ActiveNativeHookCount => (_bakeModeInstalled ? 1 : 0) + (_cullLoopInstalled ? 1 : 0);
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() => UnityLightCullOpt.OnRaidExit();
         public void Shutdown() => UnityLightCullOpt.Shutdown();

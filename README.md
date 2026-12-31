@@ -2,9 +2,9 @@
   <img src="StaticAssets/logo.jpg" alt="SPT_Butter Logo" width="220" />
 </p>
 
-<h1 align="center">SPT_Butter (<code>v0.31.1</code>)</h1>
+<h1 align="center">SPT_Butter (<code>v0.32.0</code>)</h1>
 
-High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player Tarkov (SPT 5.0.0 / 5.0.1)** built cleanly from hardware PMC/ETW telemetry forensics, AVX2+FMA3 vectorized spatial classification, and zero-marshaling x64 native hooks (`SPT_Butter.Client.dll` + `SPT_ButterNative.dll`).
+High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player Tarkov (SPT 5.0.0 / 5.0.1)** and **Project Fika (Host / Client / Headless)** built cleanly from hardware PMC/ETW telemetry forensics, AVX2+FMA3 vectorized spatial classification, and zero-marshaling x64 native hooks (`SPT_Butter.Client.dll` + `SPT_ButterNative.dll`).
 
 > **Zero Visual Compromise by Default**: Unlike aggressive config edits that cut shadow distance, foliage, or LODs, `SPT_Butter` achieves its gains by eliminating wasted redundant physics queries, off-screen/occluded AI animation work, Unity scene traversal bottlenecks, and managed-to-native marshaling overhead.
 
@@ -24,7 +24,7 @@ High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player
 
 ## Installation
 
-1. Download **`SPT_Butter-v0.31.1-SPT5.0.x.zip`** from the [Releases](../../releases) page.
+1. Download **`SPT_Butter-v0.32.0-SPT5.0.x.zip`** from the [Releases](../../releases) page.
 2. Extract the archive into your **SPT 5.0.x root directory** so files land at:
    - `BepInEx/plugins/SPT_Butter/SPT_Butter.Client.dll`
    - `BepInEx/plugins/SPT_Butter/SPT_ButterNative.dll`
@@ -61,6 +61,7 @@ Press **F12** in-game (BepInEx ConfigurationManager) to switch presets live with
 |---|---|---|---|---|
 | **`Fidelity`** *(Default)* | Uncapped (`62.5 Hz` sub-pixel far IK only) | `100%` full rate | `100%` full rate | Zero visual/animation tradeoff |
 | **`Balanced60Hz`** | Lockstep `60 Hz` (`16.67 ms`) | `100%` full rate | `100%` full rate | Maximum FPS & smoother `1% Low` in heavy AI |
+| **`EngineAndPhysicsOnly`** | `100%` vanilla AI pose/anim/combat (bypassed live) | `100%` vanilla AI | `100%` vanilla AI | Strictest AI-mod isolation while keeping Unity/PhysX gains |
 | **`Custom`** | Custom `VisibleAiTargetHz` & `VisibleAiFullRateMeters` | `100%` full rate | `100%` full rate | Per-system fine tuning |
 
 ---

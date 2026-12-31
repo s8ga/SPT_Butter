@@ -45,6 +45,8 @@ typedef struct BotsCtrlUpdateHookState {
     int32_t field_offs[BOTS_SUB_COUNT];
     uintptr_t fn_ptrs[BOTS_SUB_COUNT];
     uintptr_t mi_ptrs[BOTS_SUB_COUNT];
+    uint8_t mi_live_deref[BOTS_SUB_COUNT];
+    uint8_t pad_mi[2];
     uintptr_t target_base;
     void* stub_page;
     uint8_t orig_bytes[BOTS_CTRL_PROLOGUE_LEN];
@@ -221,8 +223,16 @@ static int32_t bots_ctrl_update_dispatch(uintptr_t inst_ptr) {
     }
 
     for (uint32_t i = 0; i < BOTS_SUB_COUNT; ++i) {
-        SubControllerUpdateFn fn = (SubControllerUpdateFn)g_bots_ctrl_update.fn_ptrs[i];
-        fn(subs[i], g_bots_ctrl_update.mi_ptrs[i]);
+        const uintptr_t mi = g_bots_ctrl_update.mi_ptrs[i];
+        uintptr_t target_fn = g_bots_ctrl_update.fn_ptrs[i];
+        if (g_bots_ctrl_update.mi_live_deref[i] != 0u && mi != 0u) {
+            const uintptr_t live_fn = __atomic_load_n((const uintptr_t*)mi, __ATOMIC_ACQUIRE);
+            if (live_fn != 0u) {
+                target_fn = live_fn;
+            }
+        }
+        SubControllerUpdateFn fn = (SubControllerUpdateFn)target_fn;
+        fn(subs[i], mi);
     }
 
     ++g_bots_ctrl_update.direct_frames;
@@ -597,6 +607,24 @@ PERFOPT_API int32_t perfopt_bots_ctrl_update_hook_install(
     memcpy(g_bots_ctrl_update.field_offs, field_offs, sizeof(g_bots_ctrl_update.field_offs));
     memcpy(g_bots_ctrl_update.fn_ptrs, fn_ptrs, sizeof(g_bots_ctrl_update.fn_ptrs));
     memcpy(g_bots_ctrl_update.mi_ptrs, mi_ptrs, sizeof(g_bots_ctrl_update.mi_ptrs));
+    memset(g_bots_ctrl_update.mi_live_deref, 0, sizeof(g_bots_ctrl_update.mi_live_deref));
+    for (uint32_t i = 0; i < BOTS_SUB_COUNT; ++i) {
+        const uintptr_t mi = mi_ptrs[i];
+        if (mi >= 0x10000u && (mi & (sizeof(uintptr_t) - 1u)) == 0u) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (VirtualQuery((LPCVOID)mi, &mbi, sizeof(mbi)) == sizeof(mbi)
+                && mbi.State == MEM_COMMIT
+                && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0u
+                && (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0u)
+            {
+                const uintptr_t cur_fn = *(const uintptr_t*)mi;
+                if (cur_fn != 0u) {
+                    g_bots_ctrl_update.mi_live_deref[i] = 1u;
+                }
+            }
+        }
+    }
     g_bots_ctrl_update.direct_frames = 0;
     g_bots_ctrl_update.fallback_frames = 0;
 

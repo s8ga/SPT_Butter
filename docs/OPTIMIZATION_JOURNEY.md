@@ -47,6 +47,13 @@ Initial profiling on dense AI raids (`24–32` bots on Streets of Tarkov and Cus
   - **`BotGroupHostility` De-LINQ**: $O(1)$ native pointer set + event dirty-gating (`94.8%–97.1%` skip rate).
   - **`ArmorLogOpt`**: Single call-site bypass eliminating combat log I/O jitter.
 
+### 7. `v0.32.0`: Multi-Mod Coexistence, Project Fika 3-Topology & Dual-CCD Scheduling
+- **Discovery**: Community testing across multi-mod and co-op setups surfaced four real-world edge cases: (1) disabling dead `Player` components broke corpse persistence on Fika Clients and Headless hosts; (2) `Fika.Headless` spoofs `SystemInfo.graphicsDeviceType = Direct3D11`, requiring reflection-based topology detection; (3) aggressive whole-module yielding sacrificed unrelated optimizations when an external mod only patched one sub-method (e.g., `ShootData.Shoot` or `Player.VisualPass`); and (4) asymmetric AMD X3D dual-CCD CPUs suffered cross-CCD latency spikes unless MainThread and Unity `JobWorkers` stayed on the V-Cache CCD.
+- **Fix**:
+  - **Fika 3-Topology + Headless `CoverBurstDeSpiker`**: Zero-dependency reflection detection for `FikaHost`, `FikaClient`, and `FikaHeadless`; skips `DisableDeadPlayer` under Fika, pauses `MotionBudget` with remote human peers, protects bots within `120 m` of teammates, enables `PhysicsSyncCoalescerOpt` + `CoverBurstDeSpiker` on Headless, and adds the live `EngineAndPhysicsOnly` F12 preset.
+  - **Per-Sub-Hook Yielding & Health Transparency**: Yields only individual colliding sub-hooks (`ShootData.Shoot`, `AddEnemyAction`, `VisualPass`, `FBBIKUpdate`, `Simulation.Update`, `CorpseShadowOpt`) and displays detected interop mods, exact Harmony yield owners, and live native/Harmony patch counts in startup logs, F12, and telemetry.
+  - **AMD Dual-CCD / 3D V-Cache & Idle Hook Cleanup**: Added `RelationCache` L3 slice scheduling (`maxL3SliceMB >= 32 && ccdThreads >= 12`), retired `SuppressIdleConfigManager` completely, and fixed `SuppressOrphanedHarmonyDetours` to restore `sharedBodyGuard.Original` cleanly.
+
 ---
 
 ## Phase 3 — Rejected Experiments (Negative Results We Measured & Cut)
@@ -66,6 +73,7 @@ Every candidate below failed controlled A/B testing (`< 0.08 ms/f` net gain or n
 | **`EnemyPartVision` `<=2`-frame Ray Cache** | Vision raycasts | Bots query visibility per bone once every `6–7` frames, resulting in **`0%`** cache hits inside a safe `<=2`-frame window |
 | **Micro-Leaf Unity Loop Prefetch Tweaks** | 70–200B Unity leaf functions | Ablation variance (`±0.3 ms`) exceeded `<0.05 ms` theoretical ceiling; pruned per Amdahl's Law |
 | **`SafeDeadLayerMask` `cullingMask` Stripping** | Camera & directional Sun masks (`v0.8.0` → removed `v0.31.1`) | Looked like a free `-51..-60 SetPass` / `-15 ShadowCasters` win in a single-spot Streets snapshot, but EFT actually renders barbed-wire fences (`Fence_concrete_*_bruno_*`) on `Triggers(13)` and grates/vehicle/building glass on `TransparentCollider(30)` across maps; removed in favor of native `UnityCullLodOpt` |
+| **`GetCover == null` Negative Caching** | `CoverFindGraphSearchData.GetCover` (`v0.32.0` candidate) | Live telemetry across 15,000-frame raids showed only `284–510` `cover_executed` calls (`< 0.01 ms/f` average cost); rejected statically in favor of surgical Fika Headless `CoverBurstDeSpiker` budget deferral only |
 
 ---
 

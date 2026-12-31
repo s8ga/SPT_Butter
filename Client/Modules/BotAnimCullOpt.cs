@@ -54,6 +54,8 @@ internal static unsafe partial class BotAnimCullOpt
     private static readonly List<BotTrackedState> ActiveBotList = new(64);
     private static readonly List<IntPtr> StaleKeysScratch = new(64);
     private static readonly Dictionary<int, bool> GlassColliderCache = new(256);
+    private static readonly Vector3[] RemotePeerPositions = new Vector3[32];
+    private const float RemotePeerProtectDistSq = 120.0f * 120.0f;
 
     private static int _lastBotSetCount = -1;
     private static int _lastSyncFrame = -1000;
@@ -117,6 +119,7 @@ internal static unsafe partial class BotAnimCullOpt
     private static byte* _animBuckets;
 
     private static volatile bool _enabled = true;
+    private static volatile bool _presetBypass;
     private static volatile bool _farCullCompletely;
     private static volatile bool _enableOcclusionCull = true;
     private static volatile bool _cullMagVisuals = true;
@@ -144,21 +147,23 @@ internal static unsafe partial class BotAnimCullOpt
 
     public static bool Enabled
     {
-        get => _enabled;
+        get => _enabled && !_presetBypass;
         set
         {
             if (_enabled == value) return;
             _enabled = value;
-            if (value)
+            if (value && !_presetBypass)
             {
                 _forceRescan = true;
             }
-            else
+            else if (!value)
             {
                 RestoreAllTracked();
             }
         }
     }
+
+    public static bool EngineAndPhysicsOnly => _presetBypass;
 
     public static bool FarCullCompletely
     {
@@ -297,7 +302,14 @@ internal static unsafe partial class BotAnimCullOpt
 
     public static void ApplyPreset(string presetName, int customHz = 0, float customFullRateMeters = 18.0f)
     {
-        if (string.Equals(presetName, "Fidelity", StringComparison.OrdinalIgnoreCase)
+        bool engineOnly = string.Equals(presetName, "EngineAndPhysicsOnly", StringComparison.OrdinalIgnoreCase);
+        if (engineOnly)
+        {
+            _activePresetName = "EngineAndPhysicsOnly";
+            _visibleAiTargetHz = 0;
+            _visibleAiFullRateMeters = Math.Clamp(customFullRateMeters, 0.0f, 30.0f);
+        }
+        else if (string.Equals(presetName, "Fidelity", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(presetName))
         {
             _activePresetName = "Fidelity";
@@ -316,8 +328,44 @@ internal static unsafe partial class BotAnimCullOpt
             _visibleAiTargetHz = customHz <= 0 ? 0 : Math.Clamp(customHz, 30, 240);
             _visibleAiFullRateMeters = Math.Clamp(customFullRateMeters, 0.0f, 30.0f);
         }
+
+        SetAiPresetBypass(engineOnly);
         ApplyVisibleCapPeriod();
         _forceRescan = true;
+    }
+
+    internal static void SyncPresetBypassToModules()
+    {
+        SetAiPresetBypass(_presetBypass, forcePropagate: true);
+    }
+
+    private static void SetAiPresetBypass(bool bypass, bool forcePropagate = false)
+    {
+        bool changed = _presetBypass != bypass;
+        _presetBypass = bypass;
+        if (changed || forcePropagate)
+        {
+            if (bypass)
+            {
+                RestoreAllTracked();
+                NativeSimd.perfopt_bot_late_clear_bots();
+                UnityAnimFilterOpt.ClearBots();
+                _lastTier0 = 0;
+                _lastTier1 = 0;
+                _lastTier2 = 0;
+                _lastOccludedDemoted = 0;
+                _lastMagDisabled = 0;
+                _lastWallLosOccluded = 0;
+            }
+            else if (changed)
+            {
+                _forceRescan = true;
+            }
+
+            BotLateTickNativeOpt.SetPresetBypass(bypass);
+            UnityAnimFilterOpt.Instance.SetPresetBypass(bypass);
+            BotCombatRayNativeOpt.Instance.SetPresetBypass(bypass);
+        }
     }
 
     private static void ApplyVisibleCapPeriod()
@@ -594,6 +642,13 @@ internal static unsafe partial class BotAnimCullOpt
             catch { return false; }
         }
 
+        // Skip dormant/ghost-mode bots (e.g. ORBIT DormancySystem calling SetActive(false)).
+        if (st.PlayerGameObject != null && st.PlayerGameObjectPtr != IntPtr.Zero)
+        {
+            if (*(IntPtr*)((byte*)st.PlayerGameObjectPtr + _cachedPtrOff) == IntPtr.Zero) return false;
+            if (!st.PlayerGameObject.activeInHierarchy) return false;
+        }
+
         if (_fnTransformGetPos != null && st.PlayerTransformPtr != IntPtr.Zero)
         {
             IntPtr tfNative = *(IntPtr*)((byte*)st.PlayerTransformPtr + _cachedPtrOff);
@@ -772,6 +827,52 @@ internal static unsafe partial class BotAnimCullOpt
         _losCursor = cursor;
     }
 
+    private static int CollectRemoteHumanPeers()
+    {
+        if (!PerfOptFrameDriver.IsFikaLoaded || PerfOptFrameDriver.IsHeadless)
+        {
+            return 0;
+        }
+        try
+        {
+            GameWorld gw = Comfort.Common.Singleton<GameWorld>.Instantiated ? Comfort.Common.Singleton<GameWorld>.Instance : null;
+            var aliveList = gw?.AllAlivePlayersList;
+            if (aliveList == null) return 0;
+            int total = aliveList.Count;
+            int found = 0;
+            for (int i = 0; i < total && found < RemotePeerPositions.Length; i++)
+            {
+                Player p = aliveList[i];
+                if (p == null || p.Pointer == IntPtr.Zero) continue;
+                if (*(IntPtr*)((byte*)p.Pointer + _cachedPtrOff) == IntPtr.Zero) continue;
+                if (p.IsYourPlayer || p.IsAI) continue;
+                if (_nativeStateOffsetsValid && *(byte*)((byte*)p.Pointer + _offPlayerIsDead) != 0) continue;
+                RemotePeerPositions[found++] = p.Position;
+            }
+            return found;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static bool IsWithinRemotePeerRange(float x, float y, float z, int peerCount)
+    {
+        for (int p = 0; p < peerCount; p++)
+        {
+            Vector3 rp = RemotePeerPositions[p];
+            float dx = x - rp.x;
+            float dy = y - rp.y;
+            float dz = z - rp.z;
+            if ((dx * dx + dy * dy + dz * dz) <= RemotePeerProtectDistSq)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static void OnRaidUpdate(int frame)
     {
         if (PerfOptFrameDriver.IsHeadless)
@@ -782,9 +883,10 @@ internal static unsafe partial class BotAnimCullOpt
 
         // Even when animator culling is disabled, keep feeding the native AI late-tick / anim-filter tables
         // whenever BotLateTickNativeOpt, tier-aware GroundCollisionRaycast, or UnityAnimFilterOpt need per-bot flags.
+        bool effectiveEnabled = _enabled && !_presetBypass;
         bool syncAnimFilter = UnityAnimFilterOpt.IsActiveForSync;
-        bool syncOnly = !_enabled && (BotLateTickNativeOpt.NeedsBotSync || syncAnimFilter);
-        if ((!_enabled && !syncOnly) || !_buffersAllocated)
+        bool syncOnly = !effectiveEnabled && (BotLateTickNativeOpt.NeedsBotSync || syncAnimFilter);
+        if ((!effectiveEnabled && !syncOnly) || !_buffersAllocated)
         {
             return;
         }
@@ -836,7 +938,7 @@ internal static unsafe partial class BotAnimCullOpt
             || Vector3.Dot(camFwd, _lastCamForward) < CosThreeDeg
             || hasOptic != _lastHadOptic
             || (hasOptic && Vector3.Dot(opticFwd, _lastOpticForward) < CosThreeDeg)
-            || (_enabled && _enableOcclusionCull && ActiveBotList.Count > 0);
+            || (effectiveEnabled && _enableOcclusionCull && ActiveBotList.Count > 0);
 
         if (extractPlanesNeeded)
         {
@@ -847,7 +949,7 @@ internal static unsafe partial class BotAnimCullOpt
             }
         }
 
-        if (_enabled && _enableOcclusionCull && ActiveBotList.Count > 0)
+        if (effectiveEnabled && _enableOcclusionCull && ActiveBotList.Count > 0)
         {
             TickInFrustumWallLos(frame, camPos, hasOptic, PerfOptFrameDriver.OpticCamera);
         }
@@ -861,7 +963,7 @@ internal static unsafe partial class BotAnimCullOpt
         if (!shouldScan)
         {
             _skippedScanFrames++;
-            if (_enabled && _animStrideEnabled)
+            if (effectiveEnabled && _animStrideEnabled)
             {
                 TickPlayableAnimatorCadence(frame);
             }
@@ -983,16 +1085,23 @@ internal static unsafe partial class BotAnimCullOpt
             }
             else
             {
-                if (!smrVis && st.BodyRenderers != null && st.BodyRenderers.Length > 0)
+                if (inOptic)
+                {
+                    st.WallOccluded = false;
+                    st.OccludedScanStreak = 0;
+                    st.LastVisible = true;
+                    flag |= NativeSimd.FlagRendererVisible;
+                }
+                else if (!smrVis && st.BodyRenderers != null && st.BodyRenderers.Length > 0)
                 {
                     st.LastVisible = false;
                     if (st.OccludedScanStreak < 1000) st.OccludedScanStreak++;
-                    if (_enableOcclusionCull && !inOptic && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans))
+                    if (_enableOcclusionCull && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans))
                     {
                         flag |= NativeSimd.FlagOccludedConfirmed;
                     }
                 }
-                else if (!_enableOcclusionCull || inOptic || distSq <= WallLosBypassDistSq)
+                else if (!_enableOcclusionCull || distSq <= WallLosBypassDistSq)
                 {
                     st.WallOccluded = false;
                     st.OccludedScanStreak = 0;
@@ -1056,6 +1165,11 @@ internal static unsafe partial class BotAnimCullOpt
             _outTier,
             _outVisMask);
 
+        int remotePeerCount = CollectRemoteHumanPeers();
+        bool hasRemotePeers = remotePeerCount > 0;
+        PerfOptFrameDriver.HasRemoteHumanPeers = hasRemotePeers;
+        BotLateTickNativeOpt.SetRemotePeersActive(hasRemotePeers);
+
         int t0 = 0, t1 = 0, t2 = 0, occDemoted = 0, magDisabled = 0, inOpticCount = 0, subpixelVisCount = 0, visCappedCount = 0, shootingWarmCount = 0;
         int syncCount = 0;
         int animSyncCount = 0;
@@ -1068,13 +1182,16 @@ internal static unsafe partial class BotAnimCullOpt
 
             byte tier = _outTier[i];
             bool shootingWarm = _shootingWarmScratch[i] != 0;
-            if (shootingWarm)
+            bool protectedByRemotePeer = hasRemotePeers
+                && (((_flags[i] & NativeSimd.FlagInCombat) != 0)
+                    || IsWithinRemotePeerRange(_px[i], _py[i], _pz[i], remotePeerCount));
+            if (shootingWarm || protectedByRemotePeer)
             {
                 tier = NativeSimd.TierFull;
-                shootingWarmCount++;
+                if (shootingWarm) shootingWarmCount++;
             }
             bool inOptic = (_outVisMask[i] & NativeSimd.VisInOptic) != 0;
-            bool confirmedOccluded = _enableOcclusionCull && !st.LastVisible && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans);
+            bool confirmedOccluded = _enableOcclusionCull && !inOptic && !protectedByRemotePeer && !st.LastVisible && (st.WallOccluded || st.OccludedScanStreak >= _occlusionConfirmScans);
             if (inOptic) inOpticCount++;
             if (!syncOnly)
             {
@@ -1092,7 +1209,7 @@ internal static unsafe partial class BotAnimCullOpt
                     ApplyTier(st.PlayerPtr, st, tier);
                 }
 
-                bool wantMagDisabled = _cullMagVisuals && !st.LastVisible && tier != NativeSimd.TierFull;
+                bool wantMagDisabled = _cullMagVisuals && !protectedByRemotePeer && !st.LastVisible && tier != NativeSimd.TierFull;
                 if (wantMagDisabled != st.MagVisualsDisabled)
                 {
                     if (wantMagDisabled) SuppressMagVisuals(st);
@@ -1120,6 +1237,7 @@ internal static unsafe partial class BotAnimCullOpt
             }
 
             bool canCapVisiblePose = visCapHz > 0
+                && !protectedByRemotePeer
                 && UnityAnimFilterOpt.Instance.Enabled
                 && UnityAnimFilterOpt.Instance.IsHealthy
                 && bodyNative != 0
@@ -1128,7 +1246,7 @@ internal static unsafe partial class BotAnimCullOpt
             if (needLateSync)
             {
                 byte lateFl = BotLateFlagAi;
-                if (confirmedOccluded || (!st.LastVisible && tier != NativeSimd.TierFull))
+                if (!protectedByRemotePeer && (confirmedOccluded || (!st.LastVisible && tier != NativeSimd.TierFull)))
                 {
                     lateFl |= BotLateFlagOccluded;
                 }
@@ -1140,7 +1258,7 @@ internal static unsafe partial class BotAnimCullOpt
                 {
                     lateFl |= BotLateFlagInOptic;
                 }
-                else if ((lateFl & BotLateFlagOccluded) == 0 && st.LastDistSq > visCutoffSq)
+                else if (!protectedByRemotePeer && (lateFl & BotLateFlagOccluded) == 0 && st.LastDistSq > visCutoffSq)
                 {
                     if (canCapVisiblePose || (visCapHz == 0 && _visibleExemptionMode == 1))
                     {
@@ -1173,6 +1291,7 @@ internal static unsafe partial class BotAnimCullOpt
                 {
                     byte effectiveTier = tier;
                     if (!shootingWarm
+                        && !protectedByRemotePeer
                         && effectiveTier == NativeSimd.TierFull
                         && !inOptic
                         && !st.LastVisible
@@ -1184,6 +1303,7 @@ internal static unsafe partial class BotAnimCullOpt
                             : NativeSimd.TierOffFrustumMid;
                     }
                     else if (!shootingWarm
+                        && !protectedByRemotePeer
                         && canCapVisiblePose
                         && effectiveTier == NativeSimd.TierFull
                         && !inOptic
@@ -1225,7 +1345,7 @@ internal static unsafe partial class BotAnimCullOpt
             _lastTier2 = t2;
             _lastOccludedDemoted = occDemoted;
             _lastMagDisabled = magDisabled;
-            if (_enabled && _animStrideEnabled)
+            if (effectiveEnabled && _animStrideEnabled)
             {
                 TickPlayableAnimatorCadence(frame);
             }

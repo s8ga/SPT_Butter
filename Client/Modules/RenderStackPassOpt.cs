@@ -190,6 +190,10 @@ internal static class RenderStackPassOpt
 
     public static void OnRaidUpdate(int frame)
     {
+        if (PerfOptFrameDriver.IsHeadless)
+        {
+            return;
+        }
         _raidFrames++;
         if (!_enabled || !_cameraLayerHygiene)
         {
@@ -439,7 +443,7 @@ internal static class RenderStackPassOpt
         [PatchPostfix]
         private static void Postfix(DistortionFeatureRenderer __instance, bool anyRenders)
         {
-            if (!_enabled || !_skipEmptyDistortion || __instance == null || anyRenders)
+            if (!_enabled || !_skipEmptyDistortion || PerfOptFrameDriver.IsHeadless || __instance == null || anyRenders)
             {
                 return;
             }
@@ -522,7 +526,7 @@ internal static class RenderStackPassOpt
         [PatchPrefix]
         private static bool Prefix(ScopeOverlayRenderer __instance)
         {
-            if (!_enabled || (!_skipIdleScopeOverlay && !_cullDistantCollimators) || __instance == null)
+            if (!_enabled || PerfOptFrameDriver.IsHeadless || (!_skipIdleScopeOverlay && !_cullDistantCollimators) || __instance == null)
             {
                 _scopeBuffersCleared = false;
                 return true;

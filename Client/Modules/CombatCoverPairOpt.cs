@@ -318,6 +318,7 @@ internal static unsafe class CombatCoverPairOpt
         bool active = _raidActive && _userEnabled;
         if (_coverInstalled)
         {
+            NativeSimd.perfopt_cover_hook_set_headless_mode(PerfOptFrameDriver.IsHeadless ? 1 : 0);
             NativeSimd.perfopt_cover_hook_set_enabled((active && _coverBurstEnabled) ? 1 : 0);
         }
         if (_pairInstalled)
@@ -418,6 +419,7 @@ internal static unsafe class CombatCoverPairOpt
         public bool Enabled { get => CombatCoverPairOpt.Enabled; set => CombatCoverPairOpt.Enabled = value; }
         public bool IsHealthy => CombatCoverPairOpt.IsHealthy;
         public string HealthDetail => CombatCoverPairOpt.HealthDetail;
+        public int ActiveNativeHookCount => (_coverInstalled ? 1 : 0) + (_pairInstalled ? 1 : 0);
         public void SetRaidActive(bool inRaid) => CombatCoverPairOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => CombatCoverPairOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) => CombatCoverPairOpt.OnRaidUpdate(frame);

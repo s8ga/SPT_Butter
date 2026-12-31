@@ -592,6 +592,9 @@ internal static unsafe partial class NativeSimd
     public static extern void perfopt_cover_hook_set_enabled(int enabled);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_cover_hook_set_headless_mode(int headless);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_cover_hook_set_max_per_frame(int maxPerFrame);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]

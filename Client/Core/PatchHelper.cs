@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using SPTushonka.Reflection.Patching;
 
 namespace SPT_Butter.Core;
@@ -10,6 +11,10 @@ namespace SPT_Butter.Core;
 /// </summary>
 internal static class PatchHelper
 {
+    private static int _activePatchCount;
+
+    public static int ActivePatchCount => Math.Max(0, Volatile.Read(ref _activePatchCount));
+
     public static bool TryEnable<TPatch>(ref TPatch slot, string moduleId, out string error)
         where TPatch : ModulePatch, new()
     {
@@ -20,6 +25,7 @@ internal static class PatchHelper
             var p = new TPatch();
             p.Enable();
             slot = p;
+            Interlocked.Increment(ref _activePatchCount);
             return true;
         }
         catch (Exception ex)
@@ -43,5 +49,6 @@ internal static class PatchHelper
         {
         }
         slot = null;
+        Interlocked.Decrement(ref _activePatchCount);
     }
 }

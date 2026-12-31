@@ -22,7 +22,17 @@ namespace SPT_Butter;
 /// </summary>
 [BepInPlugin(ModInfo.Guid, ModInfo.Name, ModInfo.Version)]
 [BepInDependency("com.odt.telemetry", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("me.sol.sain", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.chazut.orbit", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.cj.useFromAnywhere", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.janky.hollywoodcam", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.janky.hollywoodfx", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("atsuko.bloodandgore", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.sledge.pause", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.fika.core", BepInDependency.DependencyFlags.SoftDependency)]
+[BepInDependency("com.fika.headless", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInIncompatibility("com.spt.multicoreai")]
+[BepInIncompatibility("itsripper.betterperformance")]
 public sealed class Plugin : BasePlugin
 {
     internal static new ManualLogSource Log { get; private set; }
@@ -35,14 +45,24 @@ public sealed class Plugin : BasePlugin
         public bool? IsAdvanced;
         public bool? Browsable;
         public int? Order;
+        public bool? ReadOnly;
+        public bool? HideDefaultButton;
+        public bool? HideSettingName;
+        public Action<ConfigEntryBase> CustomDrawer;
     }
 
     public override void Load()
     {
         Log = base.Log;
+        Il2CppLookup.ClearYieldedSubHooks();
         if (IL2CPPChainloader.Instance.Plugins.ContainsKey("com.spt.multicoreai"))
         {
             Log.LogError("[SPT_Butter] Incompatible mod 'com.spt.multicoreai' (SPT-MultiCore-AI) is loaded and collides on 10+ native Engine/AI hooks. Disabling SPT_Butter cleanly with zero hooks installed.");
+            return;
+        }
+        if (IL2CPPChainloader.Instance.Plugins.ContainsKey("itsripper.betterperformance"))
+        {
+            Log.LogError("[SPT_Butter] Incompatible mod 'itsripper.betterperformance' (Better Performance) is loaded and collides on native hostility/physics/profile overhauls. Disabling SPT_Butter cleanly with zero hooks installed.");
             return;
         }
         NativeSimd.InitializeResolver();
@@ -55,10 +75,23 @@ public sealed class Plugin : BasePlugin
                 ? Config.Bind(section, key, defaultValue, cd)
                 : Config.Bind(section, key, defaultValue, new ConfigDescription((string)desc, null, advTag));
 
+        Config.Bind("0. Performance Preset", "RuntimeStatus", string.Empty,
+            new ConfigDescription(
+                "Live read-only diagnostic summary of loaded modules, applied native/Harmony patches, yielded sub-hooks, and CPU topology.",
+                null,
+                new ConfigurationManagerAttributes
+                {
+                    Order = 110,
+                    ReadOnly = true,
+                    HideDefaultButton = true,
+                    HideSettingName = true,
+                    CustomDrawer = DrawRuntimeStatusPanel
+                }));
+
         ConfigEntry<string> cfgPreset = Config.Bind("0. Performance Preset", "Preset", "Fidelity",
             new ConfigDescription(
-                "Fidelity (default) = 100% full pose/anim/IK rate on visible unoccluded AI; Balanced60Hz = optional CPU-saving preset (100% smooth translation + 60 Hz pose/anim/IK on unscoped visible >=18m AI, exempting <18m close-combat AI and all active OpticCamera targets); Custom = manual values below.",
-                new AcceptableValueList<string>("Fidelity", "Balanced60Hz", "Custom"),
+                "Fidelity (default) = 100% full pose/anim/IK rate on visible unoccluded AI; Balanced60Hz = optional CPU-saving preset (100% smooth translation + 60 Hz pose/anim/IK on unscoped visible >=18m AI, exempting <18m close-combat AI and all active OpticCamera targets); EngineAndPhysicsOnly = bypasses AI pose/anim/combat hooks while keeping all UnityPlayer.dll engine & PhysX caches active (live switchable without restart); Custom = manual values below.",
+                new AcceptableValueList<string>("Fidelity", "Balanced60Hz", "EngineAndPhysicsOnly", "Custom"),
                 new ConfigurationManagerAttributes { Order = 100 }));
         ConfigEntry<int> cfgVisibleAiTargetHz = Config.Bind("0. Performance Preset", "VisibleAiTargetHz", 0,
             new ConfigDescription(
@@ -77,7 +110,12 @@ public sealed class Plugin : BasePlugin
                 new ConfigurationManagerAttributes { Order = 70 }));
 
         ConfigEntry<bool> cfgCpuAffinity = BindAdv("1. CPU & Threading", "ReleaseHybridCores", true,
-            "Release 0xC03C3 core mask lock to all logical cores while keeping Unity MainThread on P-cores.");
+            "Release 0xC03C3 core mask lock to all logical cores while keeping Unity MainThread on P-cores (or V-Cache/CCD0 on dual-CCD Ryzen).");
+        ConfigEntry<string> cfgCpuPolicy = BindAdv("1. CPU & Threading", "CpuAffinityPolicy", "Auto",
+            new ConfigDescription(
+                "Auto = Hybrid P-core main / Dual-CCD 3D V-Cache single-CCD lock / Symmetric Dual-CCD MainThread on CCD0; SingleCcd = force single-CCD lock + worker clamp on symmetric Dual-CCD Ryzen; PCoresOnly / PCoresPlus4E / AllUnpinned = manual policies.",
+                new AcceptableValueList<string>("Auto", "SingleCcd", "PCoresOnly", "PCoresPlus4E", "AllUnpinned"),
+                advTag));
         ConfigEntry<int> cfgJobWorkerCount = BindAdv("1. CPU & Threading", "JobWorkerCount", 0,
             "Override Unity JobQueue active worker count (0 = Unity default; e.g. 16 reduces 35-worker spin/steal contention on hybrid CPUs).");
         ConfigEntry<bool> cfgUnityJobFence = BindAdv("1. CPU & Threading", "EnableUnityJobQueueFenceElision", true,
@@ -298,13 +336,11 @@ public sealed class Plugin : BasePlugin
         ConfigEntry<int> cfgLocalArmsSyncStride = BindAdv("4. Physics", "LocalArmsSyncStride", 0,
             "Wave 5: LocalPlayer ArmsLateUpdate Simulation.SyncTransforms cadence (0 = AutoEpoch: sync at most once per FixedUpdate physics tick + 0-frame PreShotSyncGuard; 1..8 = manual frame stride).");
         ConfigEntry<bool> cfgIdleModHooks = BindAdv("5. AI & World Loop", "EnableIdleModHookCoalescer", true,
-            "Wave 3B.1: Suppress idle in-raid ConfigurationManagerBehaviour and SPTushonka.Debugging NoclipCommand.LateUpdatePatch detours with 0-frame F12/noclip wakeup.");
-        ConfigEntry<bool> cfgSuppressConfigMgr = BindAdv("5. AI & World Loop", "SuppressIdleConfigManager", true,
-            "Suspend ConfigurationManagerBehaviour Update/LateUpdate/OnGUI during raids while DisplayingWindow is closed (Input.anyKeyDown wakes immediately).");
+            "Wave 3B.1: Suppress idle in-raid SPTushonka.Debugging NoclipCommand.LateUpdatePatch detours with 0-frame noclip wakeup.");
         ConfigEntry<bool> cfgSuppressDebugNoclip = BindAdv("5. AI & World Loop", "SuppressIdleDebugNoclip", true,
             "Suspend SPTushonka.Debugging NoclipCommand.LateUpdatePatch Harmony detour while Noclip is disabled (noclip toggle wakes immediately).");
-        ConfigEntry<bool> cfgSuppressOrphanedDetours = BindAdv("5. AI & World Loop", "SuppressOrphanedHarmonyDetours", true,
-            "Suspend 0-patch orphaned HarmonyX IL2CPP native detours automatically when unpatched or disabled.");
+        ConfigEntry<bool> cfgSuppressOrphanedDetours = BindAdv("5. AI & World Loop", "SuppressOrphanedHarmonyDetours", false,
+            "Suspend 0-patch orphaned HarmonyX IL2CPP native detours automatically when unpatched or disabled (opt-in; disabled by default for dynamic-patching mod compatibility).");
         ConfigEntry<bool> cfgBotHearingPath = BindAdv("5. AI & World Loop", "EnableBotHearingPathOpt", true,
             "Deduplicate gunshot BotHearingSensor path searches per BotsGroup, cache CheckOnDestinationsPrev across groups, and cap synchronous NavMesh calls per frame.");
         ConfigEntry<int> cfgHearingMaxPaths = BindAdv("5. AI & World Loop", "BotHearingMaxPathsPerFrame", 12,
@@ -320,11 +356,23 @@ public sealed class Plugin : BasePlugin
                 "Diagnostic sampler rate (0.0 = OFF, 0.0..1.0) cross-checking GroundRaycast/BotCast/OverlapCache hits against live PhysX.",
                 null, advTag));
 
+        static int ParseCpuPolicy(string s) => s switch
+        {
+            "PCoresOnly" => 1,
+            "PCoresPlus4E" => 2,
+            "AllUnpinned" => 3,
+            "SingleCcd" => 4,
+            _ => 0
+        };
         CpuAffinityOpt.Initialize(cfgCpuAffinity.Value);
+        CpuAffinityOpt.Policy = ParseCpuPolicy(cfgCpuPolicy.Value);
+        cfgCpuAffinity.SettingChanged += (_, _) => CpuAffinityOpt.Enabled = cfgCpuAffinity.Value;
+        cfgCpuPolicy.SettingChanged += (_, _) => CpuAffinityOpt.Policy = ParseCpuPolicy(cfgCpuPolicy.Value);
         if (cfgJobWorkerCount.Value > 0)
         {
             CpuAffinityOpt.JobWorkerCount = cfgJobWorkerCount.Value;
         }
+        cfgJobWorkerCount.SettingChanged += (_, _) => CpuAffinityOpt.JobWorkerCount = cfgJobWorkerCount.Value;
         GlobalReflectionOpt.Initialize(cfgGlobalReflection.Value, cfgReflectionDelaySec.Value);
         BotAnimCullOpt.Initialize(
             cfgBotCull.Value,
@@ -353,6 +401,7 @@ public sealed class Plugin : BasePlugin
         void OnVisibleCapSettingChanged(object sender, EventArgs args)
         {
             if (updatingPreset) return;
+            if (string.Equals(cfgPreset.Value, "EngineAndPhysicsOnly", StringComparison.OrdinalIgnoreCase)) return;
             updatingPreset = true;
             try
             {
@@ -433,8 +482,9 @@ public sealed class Plugin : BasePlugin
         cfgArmsLateBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.ArmsLateBudgetEnabled = cfgArmsLateBudget.Value;
         VisionAsyncRayBatchOpt.Initialize(cfgVisionAsyncBatch.Value);
         PhysicsSyncCoalescerOpt.Initialize(cfgPhysSyncCoalesce.Value, cfgElideAiArmsSync.Value, cfgLocalArmsSyncStride.Value);
-        IdleModHookCoalescerOpt.Initialize(cfgIdleModHooks.Value, cfgSuppressConfigMgr.Value, cfgSuppressDebugNoclip.Value, cfgSuppressOrphanedDetours.Value);
+        IdleModHookCoalescerOpt.Initialize(cfgIdleModHooks.Value, false, cfgSuppressDebugNoclip.Value, cfgSuppressOrphanedDetours.Value);
         CycleMeterOpt.Initialize(cfgCycleMeter.Value, cfgShadowVerifyRate.Value);
+        BotAnimCullOpt.SyncPresetBypassToModules();
 
         _registeredModules = new[]
         {
@@ -486,13 +536,53 @@ public sealed class Plugin : BasePlugin
         }
         RegisterTelemetry();
 
-        int healthyCount = 0;
+        GetPatchCounts(out int activeCount, out int healthyCount, out int nativePatchCount, out int harmonyPatchCount);
+        string[] yieldedHooks = Il2CppLookup.GetYieldedSubHookDetails();
+        string yieldedStr = yieldedHooks.Length == 0 ? "none" : string.Join("; ", yieldedHooks);
+        string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
+        string detectedStr = detectedMods.Length == 0 ? "none" : string.Join("; ", detectedMods);
+
+        Log.LogInfo($"[{ModInfo.Name}] Loaded v{ModInfo.DisplayVersion} (Healthy={healthyCount}/{_registeredModules.Length}, Active={activeCount}/{_registeredModules.Length}, AppliedPatches={nativePatchCount + harmonyPatchCount} [Native={nativePatchCount}, Harmony={harmonyPatchCount}], DetectedMods={detectedMods.Length} [{detectedStr}], Yielded={yieldedHooks.Length} [{yieldedStr}], Topology={PerfOptFrameDriver.Topology}, CPU={CpuAffinityOpt.TopologySummary}, OrigMask=0x{CpuAffinityOpt.OriginalMask:X}, CurMask=0x{CpuAffinityOpt.ReadCurrentProcessMask():X}).");
+    }
+
+    internal static void GetPatchCounts(out int activeModules, out int healthyModules, out int nativeHooks, out int harmonyPatches)
+    {
+        activeModules = 0;
+        healthyModules = 0;
+        nativeHooks = 0;
         for (int i = 0; i < _registeredModules.Length; i++)
         {
-            if (_registeredModules[i].IsHealthy) healthyCount++;
+            IPerfOptModule m = _registeredModules[i];
+            if (m.IsHealthy) healthyModules++;
+            if (m.Enabled) activeModules++;
+            nativeHooks += m.ActiveNativeHookCount;
         }
+        harmonyPatches = PatchHelper.ActivePatchCount;
+    }
 
-        Log.LogInfo($"[{ModInfo.Name}] Loaded v{ModInfo.DisplayVersion} (Healthy={healthyCount}/{_registeredModules.Length}, IsHybrid={CpuAffinityOpt.IsHybrid}, OrigMask=0x{CpuAffinityOpt.OriginalMask:X}, SysMask=0x{CpuAffinityOpt.SystemMask:X}, PCoreMask=0x{CpuAffinityOpt.PCoreMask:X}, SccNativeHook={SimpleCcNativeGroundOpt.Instance.Installed}, BotCastNative={BotCastNativeOpt.Instance.Installed}, BotsDispatch={BotsControllerOpt.DispatchReady}).");
+    private static void DrawRuntimeStatusPanel(ConfigEntryBase _)
+    {
+        try
+        {
+            GetPatchCounts(out int active, out int healthy, out int nativeHooks, out int harmonyPatches);
+            int totalPatches = nativeHooks + harmonyPatches;
+            string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
+            string detectedStr = detectedMods.Length == 0 ? "none" : string.Join(", ", detectedMods);
+            string[] yielded = Il2CppLookup.GetYieldedSubHookDetails();
+            string yieldedStr = yielded.Length == 0 ? "none" : string.Join(", ", yielded);
+            int workers = 0;
+            try { workers = Unity.Jobs.LowLevel.Unsafe.JobsUtility.JobWorkerCount; } catch { }
+
+            string summary =
+                $"{ModInfo.Name} v{ModInfo.DisplayVersion} | Topology: {PerfOptFrameDriver.Topology} | Preset: {BotAnimCullOpt.ActivePresetName}\n" +
+                $"Modules: {healthy}/{_registeredModules.Length} Healthy ({active} Active) | Applied Patches: {totalPatches} ({nativeHooks} Native x64, {harmonyPatches} Harmony)\n" +
+                $"Detected Interop Mods ({detectedMods.Length}): {detectedStr}\n" +
+                $"Yielded Sub-Hooks ({yielded.Length}): {yieldedStr}\n" +
+                $"CPU: {CpuAffinityOpt.TopologySummary} | Policy: {CpuAffinityOpt.PolicyName} | Mask: 0x{CpuAffinityOpt.ReadCurrentProcessMask():X} | Workers: {workers}";
+
+            UnityEngine.GUILayout.Label(summary);
+        }
+        catch { }
     }
 
     /// <summary>
@@ -565,9 +655,29 @@ public sealed class Plugin : BasePlugin
             else degraded.Add($"{m.Id}: {m.HealthDetail}");
         }
 
+        GetPatchCounts(out int activeCount, out _, out int nativeHookCount, out int harmonyPatchCount);
+        string[] yieldedHooks = Il2CppLookup.GetYieldedSubHooks();
+        string[] yieldedDetails = Il2CppLookup.GetYieldedSubHookDetails();
+        string[] detectedMods = Il2CppLookup.GetDetectedInteropMods();
+
         return new
         {
             version = ModInfo.DisplayVersion,
+            topology = PerfOptFrameDriver.Topology.ToString(),
+            is_headless = PerfOptFrameDriver.IsHeadless,
+            is_fika_loaded = PerfOptFrameDriver.IsFikaLoaded,
+            has_remote_human_peers = PerfOptFrameDriver.HasRemoteHumanPeers,
+            detected_interop_mods = detectedMods,
+            yielded_sub_hooks = yieldedHooks,
+            yielded_sub_hooks_detail = yieldedDetails,
+            applied_patches = new
+            {
+                total = nativeHookCount + harmonyPatchCount,
+                native = nativeHookCount,
+                harmony = harmonyPatchCount,
+                yielded = yieldedHooks.Length,
+                active_modules = activeCount
+            },
             health = new
             {
                 healthy_modules = healthy,

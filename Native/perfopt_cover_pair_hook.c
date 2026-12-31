@@ -69,6 +69,7 @@ typedef struct CoverHookState {
     uint64_t burst_hits;
     uint64_t executed;
     int32_t installed;
+    int32_t headless_mode;
     int32_t max_searches_per_frame;
     int32_t frame_budget_us;
     int32_t off_data_bot;
@@ -279,9 +280,10 @@ static uintptr_t cover_get_dispatch(uintptr_t self, uintptr_t data, uintptr_t me
         if ((over_count || over_us)
             && age_us <= (uint64_t)COVER_BURST_MAX_AGE * PERFOPT_FRAME_REF_US && d2 <= COVER_BURST_DIST_SQ)
         {
-            /* Strict <8m CQB invariant: only defer bots known to be >8m away from camera. */
-            const uint8_t fl = (bot_player != 0) ? perfopt_bot_late_lookup_flags(bot_player) : 0u;
-            if ((fl & BOT_LATE_FLAG_DIST_GT_8M) != 0 && cnp_is_valid_for_bot(slot->cached_cnp, bot_id)) {
+            /* Strict <8m CQB invariant when camera-tracked; on Fika Headless (no camera), allow burst deferral once valid cached cover exists. */
+            const int32_t is_headless = __atomic_load_n(&g_cover_hook.headless_mode, __ATOMIC_RELAXED);
+            const uint8_t fl = (!is_headless && bot_player != 0) ? perfopt_bot_late_lookup_flags(bot_player) : 0u;
+            if ((is_headless != 0 || (fl & BOT_LATE_FLAG_DIST_GT_8M) != 0) && cnp_is_valid_for_bot(slot->cached_cnp, bot_id)) {
                 ++g_cover_hook.burst_hits;
                 return slot->cached_cnp;
             }
@@ -424,6 +426,10 @@ PERFOPT_API int32_t perfopt_cover_hook_install(
 
 PERFOPT_API void perfopt_cover_hook_set_enabled(int32_t enabled) {
     __atomic_store_n(&g_cover_hook.hdr.enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API void perfopt_cover_hook_set_headless_mode(int32_t headless) {
+    __atomic_store_n(&g_cover_hook.headless_mode, headless ? 1 : 0, __ATOMIC_RELAXED);
 }
 
 PERFOPT_API void perfopt_cover_hook_set_max_per_frame(int32_t max_per_frame) {

@@ -176,10 +176,14 @@ uint32_t perfopt_effective_dt_us(void) {
 }
 
 PERFOPT_API void perfopt_driver_begin_frame_ex(int32_t frame, uint32_t dt_us) {
-    if (dt_us < 250u) dt_us = 250u;
-    if (dt_us > 100000u) dt_us = 100000u;
-    __atomic_store_n(&g_dt_us, dt_us, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_clock_us, (uint64_t)dt_us, __ATOMIC_RELAXED);
+    if (dt_us == 0u) {
+        __atomic_store_n(&g_dt_us, 0u, __ATOMIC_RELAXED);
+    } else {
+        if (dt_us < 250u) dt_us = 250u;
+        if (dt_us > 100000u) dt_us = 100000u;
+        __atomic_store_n(&g_dt_us, dt_us, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_clock_us, (uint64_t)dt_us, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&g_wall_clock_active, 1u, __ATOMIC_RELEASE);
 
     perfopt_scc_ground_set_frame(frame);

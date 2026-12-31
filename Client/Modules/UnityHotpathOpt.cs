@@ -331,6 +331,9 @@ internal static unsafe class UnityHotpathOpt
         public bool Enabled { get => UnityHotpathOpt.Enabled; set => UnityHotpathOpt.Enabled = value; }
         public bool IsHealthy => UnityHotpathOpt.IsHealthy;
         public string HealthDetail => UnityHotpathOpt.HealthDetail;
+        public int ActiveNativeHookCount =>
+            (_visNodesInstalled ? 1 : 0) + (_visNodesPrefetchInstalled ? 1 : 0) + (_entityIdInstalled ? 1 : 0)
+            + (_transformDirtyInstalled ? 1 : 0) + (_playableCreateFdInstalled ? 1 : 0) + (_jobSpinInstalled ? 1 : 0);
         public void OnRaidUpdate(int frame) { }
         public void OnRaidExit() => UnityHotpathOpt.OnRaidExit();
         public void Shutdown() => UnityHotpathOpt.Shutdown();

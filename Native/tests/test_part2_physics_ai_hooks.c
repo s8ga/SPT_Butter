@@ -1266,6 +1266,32 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                             {
                                 printf("FF_HOOK_TEST_FAIL: muzzle guard + aux uninstall restore\n"); ff_fails++;
                             }
+
+                            /* Test 3 (v0.32.0): Partial aux install (0, man_fn) for SAIN ShootData.Shoot yield */
+                            if (perfopt_ff_hook_install((uintptr_t)mg_fn) != 1
+                                || perfopt_ff_aux_hooks_install(0u, (uintptr_t)man_fn) != 1)
+                            {
+                                printf("FF_HOOK_TEST_FAIL: partial aux (0, man_fn) install\n"); ff_fails++;
+                            } else {
+                                uintptr_t sh_cave = 0u, mn_cave = 0u;
+                                uint32_t sh_bytes = 0u, mn_bytes = 0u;
+                                perfopt_ff_shoot_hook_get_cave(&sh_cave, &sh_bytes);
+                                perfopt_ff_manual_hook_get_cave(&mn_cave, &mn_bytes);
+                                if (sh_cave != 0u || sh_bytes != 0u || mn_cave == 0u || mn_bytes == 0u
+                                    || memcmp(shoot_fn, orig_shoot10, 10u) != 0)
+                                {
+                                    printf("FF_HOOK_TEST_FAIL: partial aux cave/bytes sh=%llu mn=%llu\n",
+                                        (unsigned long long)sh_cave, (unsigned long long)mn_cave);
+                                    ff_fails++;
+                                }
+                                perfopt_ff_hook_uninstall();
+                                if (memcmp(mg_fn, orig_mg15, 15u) != 0
+                                    || memcmp(shoot_fn, orig_shoot10, 10u) != 0
+                                    || memcmp(man_fn, orig_man13, 13u) != 0)
+                                {
+                                    printf("FF_HOOK_TEST_FAIL: partial aux uninstall restore\n"); ff_fails++;
+                                }
+                            }
                         }
                         VirtualFree(mg_page, 0, MEM_RELEASE);
                     }
@@ -1440,6 +1466,49 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                         if (memcmp(upd_fn, orig_upd15, 15u) != 0 || perfopt_bots_ctrl_update_hook_is_installed() != 0) {
                             printf("W2A_BOTS_CTRL_TEST_FAIL: update uninstall\n");
                             w2a_bots_arms_fails++;
+                        }
+                    }
+
+                    /* Dynamic MethodInfo->methodPointer update (v0.32.0 late-loading Harmony patch safety) */
+                    {
+                        *(uintptr_t*)(fake_bc + 0x10 + 3 * 8) = (uintptr_t)&subs[3];
+                        uintptr_t live_mi_slots[6];
+                        uintptr_t live_mi_ptrs[6];
+                        for (int i = 0; i < 6; ++i) {
+                            subs[i].hits = 0;
+                            subs[i].seq_slot = 0;
+                            live_mi_slots[i] = fn_ptrs[i];
+                            live_mi_ptrs[i] = (uintptr_t)&live_mi_slots[i];
+                        }
+                        /* Alternate patched sub[1] handler: writes 0xBEEF into seq_slot and increments hits by 2 */
+                        uint8_t* patched_sub1 = sub_code + 6 * 64u;
+                        uint8_t* qp = patched_sub1;
+                        *qp++ = 0x83u; *qp++ = 0x41u; *qp++ = 0x04u; *qp++ = 0x02u; /* add dword [rcx+4], 2 */
+                        *qp++ = 0xC7u; *qp++ = 0x41u; *qp++ = 0x08u;
+                        uint32_t beef = 0x0000BEEFu; memcpy(qp, &beef, 4); qp += 4; /* mov dword [rcx+8], 0xBEEF */
+                        *qp++ = 0xC3u;
+                        FlushInstructionCache(GetCurrentProcess(), patched_sub1, 64u);
+
+                        if (perfopt_bots_ctrl_update_hook_install((uintptr_t)upd_fn, f_offs, fn_ptrs, live_mi_ptrs) != 1) {
+                            printf("W2A_BOTS_CTRL_TEST_FAIL: live mi install\n");
+                            w2a_bots_arms_fails++;
+                        } else {
+                            typedef void (*VoidObjFn)(uintptr_t);
+                            VoidObjFn f_upd = (VoidObjFn)(uintptr_t)upd_fn;
+                            perfopt_bots_ctrl_update_hook_set_enabled(1);
+                            f_upd((uintptr_t)fake_bc);
+                            if (subs[1].hits != 1) {
+                                printf("W2A_BOTS_CTRL_TEST_FAIL: live mi initial hits=%d\n", subs[1].hits);
+                                w2a_bots_arms_fails++;
+                            }
+                            /* Simulate late-loading Harmony patching sub[1] MethodInfo->methodPointer */
+                            live_mi_slots[1] = (uintptr_t)patched_sub1;
+                            f_upd((uintptr_t)fake_bc);
+                            if (subs[1].hits != 3 || (uint32_t)subs[1].seq_slot != 0x0000BEEFu) {
+                                printf("W2A_BOTS_CTRL_TEST_FAIL: live mi patched hits=%d seq=0x%X\n", subs[1].hits, subs[1].seq_slot);
+                                w2a_bots_arms_fails++;
+                            }
+                            perfopt_bots_ctrl_update_hook_uninstall();
                         }
                     }
                     (void)van_calls;
@@ -2276,6 +2345,24 @@ int perfopt_run_part2_physics_ai_hooks(void) {
                             g_mock_cov_calls, (unsigned long long)cb);
                         w2b3_fails++;
                     }
+
+                    /* Headless burst test (v0.32.0): with no camera flags (bot_late cleared), headless_mode=1 still defers over-budget burst */
+                    perfopt_bot_late_clear_bots();
+                    perfopt_cover_hook_set_headless_mode(1);
+                    perfopt_bot_late_set_frame(100u);
+                    for (int i = 0; i < 4; ++i) cdata[i].center[0] += 2.0f;
+                    g_mock_cov_calls = 0;
+                    f_cov(0x111u, (uintptr_t)&cdata[1], 0); /* search 1 */
+                    f_cov(0x111u, (uintptr_t)&cdata[2], 0); /* search 2 (hits cap=2) */
+                    uintptr_t hl_def = f_cov(0x111u, (uintptr_t)&cdata[0], 0); /* headless -> deferred even with 0 camera flags */
+                    uint64_t cr2 = 0, cb2 = 0, ce2 = 0;
+                    perfopt_cover_hook_get_stats(&cr2, &cb2, &ce2, NULL);
+                    if (g_mock_cov_calls != 2 || hl_def != (uintptr_t)&cnp[1] || cb2 != 2u) {
+                        printf("W2B3_TEST_FAIL: headless burst expected calls=2 cb=2 (calls=%d cb=%llu)\n",
+                            g_mock_cov_calls, (unsigned long long)cb2);
+                        w2b3_fails++;
+                    }
+                    perfopt_cover_hook_set_headless_mode(0);
 
                     perfopt_cover_hook_uninstall();
                     if (memcmp(cov_fn, orig_cov10, 10u) != 0 || perfopt_cover_hook_is_installed() != 0) {

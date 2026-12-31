@@ -169,7 +169,7 @@ internal static class GlobalReflectionOpt
         [PatchPrefix]
         private static void Prefix(GlobalReflection __instance)
         {
-            if (__instance == null) return;
+            if (PerfOptFrameDriver.IsHeadless || __instance == null) return;
             var profile = __instance._profile;
             if (profile == null) return;
 

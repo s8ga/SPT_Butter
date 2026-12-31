@@ -19,6 +19,7 @@ internal sealed unsafe class AudioTickNativeOpt : SingleNativeHookModule
     public override string Id => "audio_tick_native";
     protected override string EnabledMutatorKey => "perfopt:AudioTick.Enabled";
     protected override NativeHookActivationMode ActivationMode => NativeHookActivationMode.RaidScoped;
+    protected override bool DisableInHeadless => true;
     protected override string CaveName => "AudioTickBudgetStub";
     protected override NativeHookHelper.NativeGetCaveFn GetCaveFn => NativeSimd.perfopt_audio_hook_get_cave;
 

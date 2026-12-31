@@ -62,7 +62,7 @@ internal static class CpuAffinityOpt
     private static readonly object Sync = new();
     private static bool _initialized;
     private static bool _enabled;
-    private static int _policy; // 0=all_cores, 1=pcores_only, 2=pcores_plus_4e, 3=all_unpinned
+    private static int _policy; // 0=auto(all_cores/vcache_ccd), 1=pcores_only, 2=pcores_plus_4e, 3=all_unpinned, 4=single_ccd
     private static bool _isHybrid;
     private static UIntPtr _originalProcessMask;
     private static UIntPtr _systemMask;
@@ -73,8 +73,13 @@ internal static class CpuAffinityOpt
     private static int _blockedRelockCalls;
     private static int _configuredJobWorkerCount;
     private static bool _hadCustomWorkerCount;
+    private static bool _autoClampedWorkers;
     private static uint _maxL3SliceMB;
+    private static uint _minL3SliceMB;
     private static uint _totalL3MB;
+    private static int _l3SliceCount;
+    private static UIntPtr _bestL3SliceMask;
+    private static int _bestL3SliceThreads;
     private static int _effectiveLogicalCores;
     private static AffinitySetPatch _patch;
 
@@ -96,7 +101,7 @@ internal static class CpuAffinityOpt
         set
         {
             EnsureInitialized();
-            int clamped = value < 0 ? 0 : (value > 3 ? 3 : value);
+            int clamped = value < 0 ? 0 : (value > 4 ? 4 : value);
             if (_policy == clamped) return;
             _policy = clamped;
             ApplyCurrentPolicy();
@@ -106,18 +111,23 @@ internal static class CpuAffinityOpt
     public static int JobWorkerCount
     {
         get => _configuredJobWorkerCount;
-        set => ApplyJobWorkerCount(value);
+        set
+        {
+            _autoClampedWorkers = false;
+            ApplyJobWorkerCount(value);
+        }
     }
 
-    private static void ApplyJobWorkerCount(int value)
+    private static void ApplyJobWorkerCount(int value, bool isAutoClamp = false)
     {
         if (value <= 0)
         {
-            _configuredJobWorkerCount = 0;
-            if (_hadCustomWorkerCount)
+            if (!isAutoClamp) _configuredJobWorkerCount = 0;
+            if (_hadCustomWorkerCount || _autoClampedWorkers)
             {
                 try { JobsUtility.ResetJobWorkerCount(); } catch { }
                 _hadCustomWorkerCount = false;
+                _autoClampedWorkers = false;
             }
             return;
         }
@@ -126,8 +136,16 @@ internal static class CpuAffinityOpt
             int maxWorkers = Math.Max(4, JobsUtility.JobWorkerMaximumCount);
             int clamped = Math.Clamp(value, 4, maxWorkers);
             JobsUtility.JobWorkerCount = clamped;
-            _configuredJobWorkerCount = clamped;
-            _hadCustomWorkerCount = true;
+            if (isAutoClamp)
+            {
+                _autoClampedWorkers = true;
+            }
+            else
+            {
+                _configuredJobWorkerCount = clamped;
+                _hadCustomWorkerCount = true;
+                _autoClampedWorkers = false;
+            }
         }
         catch { }
     }
@@ -137,7 +155,8 @@ internal static class CpuAffinityOpt
         1 => "pcores_only",
         2 => "pcores_plus_4e",
         3 => "all_unpinned",
-        _ => "all_cores"
+        4 => "single_ccd",
+        _ => IsDualCcdAsymmetric3DVcache ? "auto_vcache_ccd" : (IsDualCcdSymmetric ? "auto_ccd0_main" : "all_cores")
     };
 
     public static bool IsHybrid => _isHybrid;
@@ -149,8 +168,39 @@ internal static class CpuAffinityOpt
     public static uint MainThreadId => _mainThreadId;
     public static int BlockedRelockCalls => _blockedRelockCalls;
     public static uint MaxL3SliceMB { get { EnsureInitialized(); return _maxL3SliceMB; } }
+    public static uint MinL3SliceMB { get { EnsureInitialized(); return _minL3SliceMB; } }
     public static uint TotalL3MB { get { EnsureInitialized(); return _totalL3MB; } }
+    public static int L3SliceCount { get { EnsureInitialized(); return _l3SliceCount; } }
+    public static ulong BestL3SliceMask { get { EnsureInitialized(); return _bestL3SliceMask.ToUInt64(); } }
+    public static int BestL3SliceThreads { get { EnsureInitialized(); return _bestL3SliceThreads; } }
     public static bool IsLarge3DVcache => MaxL3SliceMB >= 64u;
+    public static bool IsDualCcdAsymmetric3DVcache
+    {
+        get
+        {
+            EnsureInitialized();
+            return !_isHybrid && _l3SliceCount >= 2 && _maxL3SliceMB >= 64u && _maxL3SliceMB > _minL3SliceMB && _bestL3SliceThreads >= 12 && _bestL3SliceMask != UIntPtr.Zero;
+        }
+    }
+    public static bool IsDualCcdSymmetric
+    {
+        get
+        {
+            EnsureInitialized();
+            return !_isHybrid && _l3SliceCount == 2 && _maxL3SliceMB >= 32u && _maxL3SliceMB == _minL3SliceMB && _bestL3SliceThreads >= 12 && _bestL3SliceMask != UIntPtr.Zero;
+        }
+    }
+    public static string TopologySummary
+    {
+        get
+        {
+            EnsureInitialized();
+            if (_isHybrid) return $"Hybrid(P=0x{_pCoreMask.ToUInt64():X},Sys=0x{_systemMask.ToUInt64():X})";
+            if (IsDualCcdAsymmetric3DVcache) return $"DualCCD-3DVcache({_maxL3SliceMB}+{_minL3SliceMB}MB,CCD=0x{_bestL3SliceMask.ToUInt64():X})";
+            if (IsDualCcdSymmetric) return $"DualCCD-Sym({_l3SliceCount}x{_maxL3SliceMB}MB,CCD0=0x{_bestL3SliceMask.ToUInt64():X})";
+            return $"Uniform(L3={_maxL3SliceMB}MB,Slices={_l3SliceCount})";
+        }
+    }
     public static int EffectiveLogicalCoreCount
     {
         get
@@ -243,8 +293,14 @@ internal static class CpuAffinityOpt
                 active_job_workers = activeWorkers,
                 effective_logical_cores = EffectiveLogicalCoreCount,
                 max_l3_slice_mb = MaxL3SliceMB,
+                min_l3_slice_mb = MinL3SliceMB,
                 total_l3_mb = TotalL3MB,
+                l3_slice_count = L3SliceCount,
+                best_l3_slice_mask = $"0x{BestL3SliceMask:X}",
                 is_3d_vcache = IsLarge3DVcache,
+                is_dual_ccd_vcache = IsDualCcdAsymmetric3DVcache,
+                is_dual_ccd_sym = IsDualCcdSymmetric,
+                topology_summary = TopologySummary,
                 is_hybrid = IsHybrid,
                 original_mask = $"0x{OriginalMask:X}",
                 system_mask = $"0x{SystemMask:X}",
@@ -280,7 +336,7 @@ internal static class CpuAffinityOpt
             _pCorePlus4EMask = ComputePCorePlus4EMask(_systemMask, _pCoreMask);
             ulong effMask = _originalProcessMask != UIntPtr.Zero ? _originalProcessMask.ToUInt64() : _systemMask.ToUInt64();
             _effectiveLogicalCores = effMask != 0UL ? BitOperations.PopCount(effMask) : Environment.ProcessorCount;
-            DiscoverL3CacheSizes(out _maxL3SliceMB, out _totalL3MB);
+            DiscoverL3CacheTopology(out _maxL3SliceMB, out _minL3SliceMB, out _totalL3MB, out _l3SliceCount, out _bestL3SliceMask, out _bestL3SliceThreads);
         }
     }
 
@@ -309,20 +365,79 @@ internal static class CpuAffinityOpt
         {
             if (_enabled)
             {
-                UIntPtr procMask = _policy switch
+                bool dualVcache = !_isHybrid && _l3SliceCount >= 2 && _maxL3SliceMB >= 64u && _maxL3SliceMB > _minL3SliceMB && _bestL3SliceThreads >= 12 && _bestL3SliceMask != UIntPtr.Zero;
+                bool dualSym = !_isHybrid && _l3SliceCount == 2 && _maxL3SliceMB >= 32u && _maxL3SliceMB == _minL3SliceMB && _bestL3SliceThreads >= 12 && _bestL3SliceMask != UIntPtr.Zero;
+                bool externalNarrowed = _originalProcessMask != UIntPtr.Zero
+                    && _systemMask != UIntPtr.Zero
+                    && _originalProcessMask != _systemMask
+                    && BitOperations.PopCount(_originalProcessMask.ToUInt64()) < BitOperations.PopCount(_systemMask.ToUInt64());
+
+                bool pinProcessToSingleCcd = false;
+                UIntPtr procMask;
+                if (_policy == 1)
                 {
-                    1 => _pCoreMask != UIntPtr.Zero ? _pCoreMask : _systemMask,
-                    2 => _pCorePlus4EMask != UIntPtr.Zero ? _pCorePlus4EMask : _systemMask,
-                    _ => _systemMask
-                };
-                if (procMask != UIntPtr.Zero)
+                    procMask = _pCoreMask != UIntPtr.Zero ? _pCoreMask : _systemMask;
+                }
+                else if (_policy == 2)
+                {
+                    procMask = _pCorePlus4EMask != UIntPtr.Zero ? _pCorePlus4EMask : _systemMask;
+                }
+                else if (_policy == 3)
+                {
+                    procMask = _systemMask;
+                }
+                else if (_policy == 4 && (dualVcache || dualSym))
+                {
+                    procMask = _bestL3SliceMask;
+                    pinProcessToSingleCcd = true;
+                }
+                else if (_policy == 0 && dualVcache && !PerfOptFrameDriver.IsHeadless && !externalNarrowed)
+                {
+                    // Asymmetric 3D V-Cache (7900X3D/7950X3D/9900X3D/9950X3D): keep process + JobWorkers inside the V-Cache CCD
+                    // (rescues Linux Proton and Windows setups where Xbox Game Bar CCD parking is inactive).
+                    procMask = _bestL3SliceMask;
+                    pinProcessToSingleCcd = true;
+                }
+                else
+                {
+                    procMask = _systemMask;
+                }
+
+                if (procMask != UIntPtr.Zero && (procMask.ToUInt64() & _systemMask.ToUInt64()) != 0UL)
                 {
                     SetProcessAffinityMask(GetCurrentProcess(), procMask);
                 }
+
+                if (pinProcessToSingleCcd)
+                {
+                    // Prevent 31+ Unity JobWorkers from spin-contending inside a single 12T/16T CCD.
+                    if (_configuredJobWorkerCount <= 0)
+                    {
+                        try
+                        {
+                            int curWorkers = JobsUtility.JobWorkerCount;
+                            int targetWorkers = Math.Clamp(_bestL3SliceThreads - 2, 4, Math.Max(4, curWorkers));
+                            if (curWorkers > targetWorkers)
+                            {
+                                ApplyJobWorkerCount(targetWorkers, isAutoClamp: true);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                else if (_autoClampedWorkers && _configuredJobWorkerCount <= 0)
+                {
+                    ApplyJobWorkerCount(0, isAutoClamp: true);
+                }
+
                 ApplyMainThreadMaskLocked();
             }
             else
             {
+                if (_autoClampedWorkers && _configuredJobWorkerCount <= 0)
+                {
+                    ApplyJobWorkerCount(0, isAutoClamp: true);
+                }
                 ApplyRestoreLocked();
             }
         }
@@ -342,6 +457,19 @@ internal static class CpuAffinityOpt
         if (_isHybrid && _pCoreMask != UIntPtr.Zero)
         {
             SetThreadAffinityMask(_mainThreadHandle, _pCoreMask);
+            return;
+        }
+        bool dualCcd = !_isHybrid
+            && _l3SliceCount >= 2
+            && _maxL3SliceMB >= 32u
+            && _bestL3SliceThreads >= 12
+            && _bestL3SliceMask != UIntPtr.Zero
+            && (_maxL3SliceMB > _minL3SliceMB || _l3SliceCount == 2);
+        if (dualCcd && (_bestL3SliceMask.ToUInt64() & _systemMask.ToUInt64()) != 0UL)
+        {
+            // Pin Unity MainThread inside the V-Cache CCD (asymmetric X3D) or CCD0 (symmetric dual-CCD)
+            // so the OS scheduler never bounces hot GameWorld/RendererScene state across Infinity Fabric.
+            SetThreadAffinityMask(_mainThreadHandle, _bestL3SliceMask);
         }
     }
 
@@ -427,12 +555,22 @@ internal static class CpuAffinityOpt
 
     /// <summary>
     /// Queries Windows <c>GetLogicalProcessorInformationEx</c> (<c>RelationCache</c>) to determine
-    /// largest single L3 cache slice size and aggregate L3 capacity in MB.
+    /// distinct Group-0 L3 cache slices, sizes (max/min/total MB), and the best L3 CCD affinity mask.
     /// </summary>
-    private static unsafe void DiscoverL3CacheSizes(out uint maxL3SliceMb, out uint totalL3Mb)
+    private static unsafe void DiscoverL3CacheTopology(
+        out uint maxL3SliceMb,
+        out uint minL3SliceMb,
+        out uint totalL3Mb,
+        out int l3SliceCount,
+        out UIntPtr bestL3SliceMask,
+        out int bestL3SliceThreads)
     {
         maxL3SliceMb = 0;
+        minL3SliceMb = 0;
         totalL3Mb = 0;
+        l3SliceCount = 0;
+        bestL3SliceMask = UIntPtr.Zero;
+        bestL3SliceThreads = 0;
         uint len = 0;
         GetLogicalProcessorInformationEx(RelationCache, IntPtr.Zero, ref len);
         if (len == 0 || Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
@@ -449,7 +587,11 @@ internal static class CpuAffinityOpt
             }
 
             uint maxBytes = 0;
+            uint minBytes = uint.MaxValue;
             ulong totalBytes = 0;
+            ulong bestMask = 0;
+            int sliceCount = 0;
+            ulong seenUnion = 0;
             uint offset = 0;
             while (offset + 40 <= len)
             {
@@ -463,17 +605,44 @@ internal static class CpuAffinityOpt
                     byte level = *(entry + 8);
                     uint cacheBytes = *(uint*)(entry + 12);
                     int cacheType = *(int*)(entry + 16);
-                    if (level == 3 && (cacheType == 0 || cacheType == 2))
+                    if (level == 3 && (cacheType == 0 || cacheType == 2) && cacheBytes > 0)
                     {
-                        if (cacheBytes > maxBytes) maxBytes = cacheBytes;
-                        totalBytes += cacheBytes;
+                        ulong sliceMask = 0;
+                        ushort group = 0;
+                        if (size >= 56)
+                        {
+                            sliceMask = *(ulong*)(entry + 40);
+                            group = *(ushort*)(entry + 48);
+                        }
+
+                        if (group == 0)
+                        {
+                            bool distinct = sliceMask == 0 || (seenUnion & sliceMask) == 0;
+                            if (distinct)
+                            {
+                                seenUnion |= sliceMask;
+                                sliceCount++;
+                                totalBytes += cacheBytes;
+                                if (cacheBytes < minBytes) minBytes = cacheBytes;
+                                if (cacheBytes > maxBytes
+                                    || (cacheBytes == maxBytes && sliceMask != 0 && (bestMask == 0 || sliceMask < bestMask)))
+                                {
+                                    maxBytes = cacheBytes;
+                                    bestMask = sliceMask;
+                                }
+                            }
+                        }
                     }
                 }
                 offset += size;
             }
 
             maxL3SliceMb = maxBytes / (1024u * 1024u);
+            minL3SliceMb = minBytes == uint.MaxValue ? 0u : (minBytes / (1024u * 1024u));
             totalL3Mb = (uint)(totalBytes / (1024UL * 1024UL));
+            l3SliceCount = sliceCount;
+            bestL3SliceMask = new UIntPtr(bestMask);
+            bestL3SliceThreads = bestMask != 0UL ? BitOperations.PopCount(bestMask) : 0;
         }
         finally
         {

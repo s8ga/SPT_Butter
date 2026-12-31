@@ -33,6 +33,7 @@ internal static unsafe class PhysicsSimOpt
     private static extern IntPtr RtlLookupFunctionEntry(ulong controlPc, out ulong imageBase, IntPtr historyTable);
 
     private static bool _installed;
+    private static bool _yielded;
     private static bool _simCaveRegistered;
     private static bool _suppCaveRegistered;
     private static volatile bool _enabled = true;
@@ -43,7 +44,7 @@ internal static unsafe class PhysicsSimOpt
     private static string _healthDetail = "uninitialized";
 
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
-    public static bool IsHealthy => _installed;
+    public static bool IsHealthy => _installed || _yielded;
     public static string HealthDetail => _healthDetail;
 
     public static bool Enabled
@@ -173,6 +174,17 @@ internal static unsafe class PhysicsSimOpt
         _freshNearTargetHz = Math.Clamp(freshNearTargetHz, 0, 240);
         _sleepSkipEnabled = sleepSkipEnabled;
         _freshGraceMs = Math.Clamp(freshGraceMs, 0, 5000);
+        _yielded = false;
+
+        if (Il2CppLookup.IsHarmonyPatched(typeof(PhysicsExtensions.Simulation), "Update", Type.EmptyTypes, out string simOwners))
+        {
+            _installed = false;
+            _yielded = true;
+            _enabled = false;
+            _healthDetail = $"yielded ({simOwners})";
+            Il2CppLookup.RecordYieldedSubHook("PhysicsExtensions.Simulation.Update", simOwners);
+            return;
+        }
 
         var errors = new List<string>();
 
@@ -349,6 +361,7 @@ internal static unsafe class PhysicsSimOpt
         public bool Enabled { get => PhysicsSimOpt.Enabled; set => PhysicsSimOpt.Enabled = value; }
         public bool IsHealthy => PhysicsSimOpt.IsHealthy;
         public string HealthDetail => PhysicsSimOpt.HealthDetail;
+        public int ActiveNativeHookCount => _installed ? 2 : 0;
         public void SetRaidActive(bool inRaid) => PhysicsSimOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsSimOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidExit() { }

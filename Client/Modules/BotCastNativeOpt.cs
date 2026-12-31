@@ -101,6 +101,12 @@ internal sealed unsafe class BotCastNativeOpt : SingleNativeHookModule
             return;
         }
 
+        if (!Il2CppLookup.IsAddressInGameAssembly(_castBasePtr))
+        {
+            YieldInstall("BotMover.CastFromPos", "external native redirect outside GameAssembly.dll");
+            return;
+        }
+
         bool ok = NativeSimd.perfopt_bot_ray_hook_install(
             (nuint)_castBasePtr,
             ScanStartOffset,

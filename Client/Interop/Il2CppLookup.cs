@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using BepInEx.Unity.IL2CPP;
+using HarmonyLib;
 using Il2CppInterop.Common;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -317,6 +320,296 @@ internal static unsafe class Il2CppLookup
         {
             errors?.Add($"{label} exception: {ex.Message}");
             return false;
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+    private static bool _gameAssemblyRangeResolved;
+    private static ulong _gameAssemblyBase;
+    private static ulong _gameAssemblyEnd;
+
+    private static readonly object _yieldedLock = new();
+    private static readonly List<string> _yieldedSubHooks = new(16);
+    private static readonly List<string> _yieldedSubHookDetails = new(16);
+    private static readonly Dictionary<string, string> _detectedInteropMods = new(16, StringComparer.OrdinalIgnoreCase);
+
+    private static readonly (string Guid, string Adaptation)[] KnownInteropMods =
+    {
+        ("com.fika.core", "Fika topology + DisableDeadPlayer/120m peer guard"),
+        ("com.fika.headless", "Headless render/audio dormancy + CoverBurst/PhysSync"),
+        ("atsuko.bloodandgore", "yield CorpseShadowOpt"),
+        ("com.janky.hollywoodfx", "CorpseShadowOpt ragdoll rigidbody sleep wait"),
+        ("me.sol.sain", "AI/combat sub-hook coexistence"),
+        ("xyz.drakia.bigbrain", "custom AI brain layer scheduling intact"),
+        ("com.janky.hollywoodcam", "VisualPass/IK sub-hook coexistence"),
+        ("com.sledge.pause", "Simulation.Update/pause clock freeze"),
+        ("com.chazut.orbit", "orbit/combat sub-hook coexistence"),
+        ("com.cj.skillsextended", "skills/GC coexistence"),
+        ("com.cj.useFromAnywhere", "hands/animation coexistence"),
+        ("com.odt.telemetry", "TelemetryBus live metrics & mutators")
+    };
+
+    public static bool IsPluginLoaded(string guid)
+    {
+        if (string.IsNullOrEmpty(guid)) return false;
+        try
+        {
+            var chainloader = IL2CPPChainloader.Instance;
+            return chainloader?.Plugins != null && chainloader.Plugins.ContainsKey(guid);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void AddOwnersFromPatchList(IList<Patch> list, List<string> owners)
+    {
+        if (list == null) return;
+        for (int i = 0; i < list.Count; i++)
+        {
+            string owner = list[i]?.owner;
+            if (string.IsNullOrEmpty(owner) || string.Equals(owner, ModInfo.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!owners.Contains(owner))
+            {
+                owners.Add(owner);
+            }
+        }
+    }
+
+    private static string CollectExternalHarmonyOwners(MethodBase method)
+    {
+        if (method == null) return string.Empty;
+        try
+        {
+            Patches info = Harmony.GetPatchInfo(method);
+            if (info == null) return string.Empty;
+            var owners = new List<string>(4);
+            AddOwnersFromPatchList(info.Prefixes, owners);
+            AddOwnersFromPatchList(info.Postfixes, owners);
+            AddOwnersFromPatchList(info.Finalizers, owners);
+            AddOwnersFromPatchList(info.Transpilers, owners);
+            AddOwnersFromPatchList(info.ILManipulators, owners);
+            if (owners.Count > 0)
+            {
+                return string.Join(", ", owners);
+            }
+            bool hasAny = (info.Prefixes != null && info.Prefixes.Count > 0)
+                || (info.Postfixes != null && info.Postfixes.Count > 0)
+                || (info.Finalizers != null && info.Finalizers.Count > 0)
+                || (info.Transpilers != null && info.Transpilers.Count > 0)
+                || (info.ILManipulators != null && info.ILManipulators.Count > 0);
+            return hasAny ? "external Harmony patch" : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    public static bool IsHarmonyPatched(MethodBase method)
+        => IsHarmonyPatched(method, out _);
+
+    public static bool IsHarmonyPatched(MethodBase method, out string externalOwners)
+    {
+        externalOwners = CollectExternalHarmonyOwners(method);
+        return !string.IsNullOrEmpty(externalOwners);
+    }
+
+    public static bool IsHarmonyPatched(Type type, string methodName, Type[] parameterTypes = null)
+        => IsHarmonyPatched(type, methodName, parameterTypes, out _);
+
+    public static bool IsHarmonyPatched(Type type, string methodName, Type[] parameterTypes, out string externalOwners)
+    {
+        externalOwners = string.Empty;
+        if (type == null || string.IsNullOrEmpty(methodName)) return false;
+        try
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+            MethodInfo mi;
+            if (parameterTypes != null)
+            {
+                mi = type.GetMethod(methodName, flags, null, parameterTypes, null);
+                return IsHarmonyPatched(mi, out externalOwners);
+            }
+
+            MethodInfo[] all = type.GetMethods(flags | BindingFlags.DeclaredOnly);
+            var combinedOwners = new List<string>(4);
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (string.Equals(all[i].Name, methodName, StringComparison.Ordinal) && IsHarmonyPatched(all[i], out string owners))
+                {
+                    if (!combinedOwners.Contains(owners)) combinedOwners.Add(owners);
+                }
+            }
+            if (combinedOwners.Count > 0)
+            {
+                externalOwners = string.Join(", ", combinedOwners);
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsAddressInGameAssembly(IntPtr addr)
+    {
+        if (addr == IntPtr.Zero) return false;
+        EnsureGameAssemblyRange();
+        if (_gameAssemblyBase == 0 || _gameAssemblyEnd <= _gameAssemblyBase)
+        {
+            return true;
+        }
+        ulong a = (ulong)addr;
+        return a >= _gameAssemblyBase && a < _gameAssemblyEnd;
+    }
+
+    private static void EnsureGameAssemblyRange()
+    {
+        if (_gameAssemblyRangeResolved) return;
+        _gameAssemblyRangeResolved = true;
+        try
+        {
+            IntPtr hMod = GetModuleHandleW("GameAssembly.dll");
+            if (hMod == IntPtr.Zero) return;
+            byte* basePtr = (byte*)hMod;
+            if (*(ushort*)basePtr != 0x5A4D) return;
+            int eLfanew = *(int*)(basePtr + 0x3C);
+            if (eLfanew <= 0 || eLfanew > 0x10000) return;
+            byte* nt = basePtr + eLfanew;
+            if (*(uint*)nt != 0x00004550u) return;
+            if (*(ushort*)(nt + 0x18) != 0x020B) return;
+            uint sizeOfImage = *(uint*)(nt + 0x50);
+            if (sizeOfImage < 0x10000u) return;
+            _gameAssemblyBase = (ulong)hMod;
+            _gameAssemblyEnd = _gameAssemblyBase + sizeOfImage;
+        }
+        catch
+        {
+            _gameAssemblyBase = 0;
+            _gameAssemblyEnd = 0;
+        }
+    }
+
+    public static void RecordDetectedMod(string modId, string adaptation)
+    {
+        if (string.IsNullOrEmpty(modId)) return;
+        string cleanId = modId.Trim();
+        lock (_yieldedLock)
+        {
+            if (_detectedInteropMods.TryGetValue(cleanId, out string existing))
+            {
+                if (!string.IsNullOrEmpty(adaptation) && !existing.Contains(adaptation, StringComparison.Ordinal))
+                {
+                    _detectedInteropMods[cleanId] = string.IsNullOrEmpty(existing)
+                        ? adaptation
+                        : $"{existing}; {adaptation}";
+                }
+            }
+            else
+            {
+                _detectedInteropMods[cleanId] = adaptation ?? string.Empty;
+            }
+        }
+    }
+
+    public static void ScanLoadedInteropMods()
+    {
+        try
+        {
+            var plugins = IL2CPPChainloader.Instance?.Plugins;
+            if (plugins == null) return;
+            for (int i = 0; i < KnownInteropMods.Length; i++)
+            {
+                if (plugins.ContainsKey(KnownInteropMods[i].Guid))
+                {
+                    RecordDetectedMod(KnownInteropMods[i].Guid, KnownInteropMods[i].Adaptation);
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static string[] GetDetectedInteropMods()
+    {
+        ScanLoadedInteropMods();
+        lock (_yieldedLock)
+        {
+            if (_detectedInteropMods.Count == 0) return Array.Empty<string>();
+            var res = new string[_detectedInteropMods.Count];
+            int idx = 0;
+            foreach (var kv in _detectedInteropMods)
+            {
+                res[idx++] = string.IsNullOrEmpty(kv.Value) ? kv.Key : $"{kv.Key} ({kv.Value})";
+            }
+            Array.Sort(res, StringComparer.OrdinalIgnoreCase);
+            return res;
+        }
+    }
+
+    public static void RecordYieldedSubHook(string hookName, string reason = "external Harmony patch")
+    {
+        if (string.IsNullOrEmpty(hookName)) return;
+        string cleanReason = string.IsNullOrEmpty(reason) ? "external Harmony patch" : reason;
+        bool added = false;
+        lock (_yieldedLock)
+        {
+            if (!_yieldedSubHooks.Contains(hookName))
+            {
+                _yieldedSubHooks.Add(hookName);
+                _yieldedSubHookDetails.Add($"{hookName} -> {cleanReason}");
+                added = true;
+            }
+        }
+        if (!string.Equals(cleanReason, "external Harmony patch", StringComparison.OrdinalIgnoreCase))
+        {
+            string[] parts = cleanReason.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string owner = parts[i].Trim();
+                if (!string.IsNullOrEmpty(owner))
+                {
+                    RecordDetectedMod(owner, $"yield:{hookName}");
+                }
+            }
+        }
+        if (added)
+        {
+            Plugin.Log?.LogInfo($"[Interop] Yielding {hookName} to {cleanReason}.");
+        }
+    }
+
+    public static string[] GetYieldedSubHooks()
+    {
+        lock (_yieldedLock)
+        {
+            return _yieldedSubHooks.Count == 0 ? Array.Empty<string>() : _yieldedSubHooks.ToArray();
+        }
+    }
+
+    public static string[] GetYieldedSubHookDetails()
+    {
+        lock (_yieldedLock)
+        {
+            return _yieldedSubHookDetails.Count == 0 ? Array.Empty<string>() : _yieldedSubHookDetails.ToArray();
+        }
+    }
+
+    public static void ClearYieldedSubHooks()
+    {
+        lock (_yieldedLock)
+        {
+            _yieldedSubHooks.Clear();
+            _yieldedSubHookDetails.Clear();
+            _detectedInteropMods.Clear();
         }
     }
 }

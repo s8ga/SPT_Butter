@@ -174,6 +174,7 @@ internal static unsafe class UnityCullLodOpt
         public bool Enabled { get => UnityCullLodOpt.Enabled; set => UnityCullLodOpt.Enabled = value; }
         public bool IsHealthy => UnityCullLodOpt.IsHealthy;
         public string HealthDetail => UnityCullLodOpt.HealthDetail;
+        public int ActiveNativeHookCount => (_lodInstalled ? 1 : 0) + (_filterInstalled ? 1 : 0) + (_frustumInstalled ? 1 : 0);
         public void SetRaidActive(bool inRaid) => UnityCullLodOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => UnityCullLodOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) { }

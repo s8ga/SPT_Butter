@@ -405,6 +405,7 @@ internal static unsafe class PhysicsOverlapCacheOpt
         public bool Enabled { get => PhysicsOverlapCacheOpt.Enabled; set => PhysicsOverlapCacheOpt.Enabled = value; }
         public bool IsHealthy => PhysicsOverlapCacheOpt.IsHealthy;
         public string HealthDetail => PhysicsOverlapCacheOpt.HealthDetail;
+        public int ActiveNativeHookCount => (_ceInstalled ? 1 : 0) + (_ceCamInstalled ? 1 : 0) + (_sccInstalled ? 1 : 0);
         public void SetRaidActive(bool inRaid) => PhysicsOverlapCacheOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsOverlapCacheOpt.TryRegisterCodeCavesWithTelemetry();
         public void OnRaidUpdate(int frame) { }

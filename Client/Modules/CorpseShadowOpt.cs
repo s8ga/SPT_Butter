@@ -73,6 +73,8 @@ internal static unsafe class CorpseShadowOpt
     private static int _cachedPtrOff = Il2CppLookup.FallbackCachedPtrOffset;
     private static volatile bool _enabled = true;
     private static bool _isHealthy;
+    private static bool _yieldedToDbbag;
+    private static bool _hollywoodFxPresent;
     private static string _healthDetail = "uninitialized";
     private static float _maxMeters = 20.0f;
     private static float _smallPartMaxM = 0.15f;
@@ -83,9 +85,14 @@ internal static unsafe class CorpseShadowOpt
 
     public static bool Enabled
     {
-        get => _enabled;
+        get => !_yieldedToDbbag && _enabled;
         set
         {
+            if (_yieldedToDbbag)
+            {
+                _enabled = false;
+                return;
+            }
             if (_enabled == value) return;
             _enabled = value;
             if (!value)
@@ -141,6 +148,18 @@ internal static unsafe class CorpseShadowOpt
         _cachedPtrOff = Il2CppLookup.UnityObjectCachedPtrOffset;
         _maxMeters = Math.Clamp(maxMeters, 5.0f, 150.0f);
         _smallPartMaxM = Math.Clamp(smallPartMaxMeters, 0.0f, 0.50f);
+        _yieldedToDbbag = false;
+        _hollywoodFxPresent = Il2CppLookup.IsPluginLoaded("com.janky.hollywoodfx");
+
+        if (Il2CppLookup.IsPluginLoaded("atsuko.bloodandgore"))
+        {
+            _yieldedToDbbag = true;
+            _isHealthy = true;
+            _enabled = false;
+            _healthDetail = "yielded (atsuko.bloodandgore)";
+            Il2CppLookup.RecordYieldedSubHook("CorpseShadowOpt", "atsuko.bloodandgore");
+            return;
+        }
 
         bool ok = PatchHelper.TryEnable(ref _playerOnDeadPatch, "corpse_shadow_opt", out string err1);
         ok &= PatchHelper.TryEnable(ref _createRagdollPatch, "corpse_shadow_opt", out string err2);
@@ -269,18 +288,57 @@ internal static unsafe class CorpseShadowOpt
 
     private static bool IsCorpseSettled(Corpse corpse, float ageSec)
     {
-        if (ageSec >= 4.5f) return true;
         if (!corpse.HasRagdoll) return true;
         CorpseRagdoll rag = corpse.Ragdoll;
-        return rag == null || rag._isPhysicsDone;
+        if (rag == null) return true;
+
+        if (_hollywoodFxPresent)
+        {
+            if (ageSec >= 16.0f) return true;
+            if (rag._isPhysicsDone) return true;
+            return AreRagdollRigidbodiesSleeping(rag);
+        }
+
+        if (ageSec >= 4.5f) return true;
+        return rag._isPhysicsDone;
+    }
+
+    private static bool AreRagdollRigidbodiesSleeping(CorpseRagdoll rag)
+    {
+        try
+        {
+            var spawners = rag._rigidbodySpawners;
+            if (spawners != null)
+            {
+                for (int i = 0; i < spawners.Length; i++)
+                {
+                    var sp = spawners[i];
+                    if (sp == null || !IsUnityObjAlive(sp.Pointer)) continue;
+                    Rigidbody rb = sp.Rigidbody;
+                    if (rb != null && IsUnityObjAlive(rb.Pointer) && !rb.isKinematic && !rb.IsSleeping())
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            Rigidbody wrb = rag._weaponRigidbody;
+            if (wrb != null && IsUnityObjAlive(wrb.Pointer) && !wrb.isKinematic && !wrb.IsSleeping())
+            {
+                return false;
+            }
+        }
+        catch { }
+        return true;
     }
 
     private static void DisableDeadPlayer(Player player)
     {
+        if (PerfOptFrameDriver.IsFikaLoaded || PerfOptFrameDriver.IsHeadless) return;
         if (player == null || !IsUnityObjAlive(player.Pointer)) return;
         try
         {
-            if (player.IsYourPlayer) return;
+            if (player.IsYourPlayer || !player.IsAI) return;
             var hc = player.HealthController;
             if (hc != null && hc.IsAlive) return;
             if (player.enabled)
@@ -294,7 +352,7 @@ internal static unsafe class CorpseShadowOpt
 
     private static void EnqueuePending(Player player, Corpse corpse)
     {
-        if (!_enabled || !PerfOptFrameDriver.IsInRaid) return;
+        if (!_enabled || !PerfOptFrameDriver.IsInRaid || PerfOptFrameDriver.IsHeadless) return;
         IntPtr pPtr = (player != null && IsUnityObjAlive(player.Pointer)) ? player.Pointer : IntPtr.Zero;
         IntPtr cPtr = (corpse != null && IsUnityObjAlive(corpse.Pointer)) ? corpse.Pointer : IntPtr.Zero;
         if (pPtr == IntPtr.Zero && cPtr == IntPtr.Zero) return;
@@ -322,7 +380,7 @@ internal static unsafe class CorpseShadowOpt
             PlayerPtr = pPtr,
             Corpse = corpse,
             CorpsePtr = cPtr,
-            DiedAtTime = Time.unscaledTime
+            DiedAtTime = Time.time
         });
     }
 
@@ -373,7 +431,7 @@ internal static unsafe class CorpseShadowOpt
     private static void ProcessPendingCorpses()
     {
         if (!_enabled || !PerfOptFrameDriver.IsInRaid || PendingCorpses.Count == 0) return;
-        float now = Time.unscaledTime;
+        float now = Time.time;
         int i = 0;
         while (i < PendingCorpses.Count)
         {
@@ -587,7 +645,7 @@ internal static unsafe class CorpseShadowOpt
 
         public void OnRaidUpdate(int frame)
         {
-            if (!_enabled || !_isHealthy) return;
+            if (!_enabled || !_isHealthy || PerfOptFrameDriver.IsHeadless) return;
             if ((frame & 31) == 0)
             {
                 DiscoverCorpsesFromLootList();
@@ -658,7 +716,7 @@ internal static unsafe class CorpseShadowOpt
         [PatchPostfix]
         private static void Postfix(Player __instance)
         {
-            if (!_enabled || __instance == null) return;
+            if (!_enabled || PerfOptFrameDriver.IsHeadless || __instance == null) return;
             try
             {
                 if (__instance.IsYourPlayer) return;
@@ -681,7 +739,7 @@ internal static unsafe class CorpseShadowOpt
         [PatchPostfix]
         private static void Postfix(Corpse __instance)
         {
-            if (!_enabled || __instance == null) return;
+            if (!_enabled || PerfOptFrameDriver.IsHeadless || __instance == null) return;
             try
             {
                 if (!__instance.HasRagdoll)

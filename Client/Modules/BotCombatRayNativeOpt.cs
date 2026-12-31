@@ -18,6 +18,10 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     private int _maxAgeFrames = 2;
     private bool _muzzleGuardReady;
     private bool _auxHooksInstalled;
+    private bool _shootAuxInstalled;
+    private bool _manualAuxInstalled;
+    private bool _shootAuxYielded;
+    private bool _manualAuxYielded;
     private bool _shootCaveRegistered;
     private bool _manualCaveRegistered;
 
@@ -25,6 +29,7 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     public static IPerfOptModule Module => Instance;
 
     public override string Id => "bot_combat_ray_native";
+    public override int ActiveNativeHookCount => (Installed ? 1 : 0) + (_shootAuxInstalled ? 1 : 0) + (_manualAuxInstalled ? 1 : 0);
     protected override string EnabledMutatorKey => "perfopt:BotCombatRayNative.Enabled";
     protected override NativeHookActivationMode ActivationMode => NativeHookActivationMode.RaidScoped;
     protected override string CaveName => "CheckFriendlyFireCacheStub";
@@ -39,6 +44,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
         NativeSimd.perfopt_ff_hook_uninstall();
         _muzzleGuardReady = false;
         _auxHooksInstalled = false;
+        _shootAuxInstalled = false;
+        _manualAuxInstalled = false;
     }
     protected override void ResetNativeCache() => NativeSimd.perfopt_ff_cache_reset();
 
@@ -54,8 +61,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     public override void RegisterCodeCaves()
     {
         base.RegisterCodeCaves();
-        NativeHookHelper.TryRegisterCave(ref _shootCaveRegistered, _auxHooksInstalled, "ShootDataShootGuardStub", NativeSimd.perfopt_ff_shoot_hook_get_cave);
-        NativeHookHelper.TryRegisterCave(ref _manualCaveRegistered, _auxHooksInstalled, "ShootDataManualUpdateGuardStub", NativeSimd.perfopt_ff_manual_hook_get_cave);
+        NativeHookHelper.TryRegisterCave(ref _shootCaveRegistered, _shootAuxInstalled, "ShootDataShootGuardStub", NativeSimd.perfopt_ff_shoot_hook_get_cave);
+        NativeHookHelper.TryRegisterCave(ref _manualCaveRegistered, _manualAuxInstalled, "ShootDataManualUpdateGuardStub", NativeSimd.perfopt_ff_manual_hook_get_cave);
     }
 
     public int MaxAgeFrames
@@ -101,6 +108,17 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     private void InitializeCore(bool initialEnabled, int maxAgeFrames)
     {
         _maxAgeFrames = Math.Clamp(maxAgeFrames, 0, 16);
+        _shootAuxInstalled = false;
+        _manualAuxInstalled = false;
+        _shootAuxYielded = false;
+        _manualAuxYielded = false;
+
+        if (Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.CheckFriendlyFire), new[] { typeof(Vector3), typeof(Vector3) }, out string ffOwners))
+        {
+            YieldInstall("ShootData.CheckFriendlyFire", ffOwners);
+            return;
+        }
+
         var errors = new List<string>();
         bool ffOk = Il2CppLookup.TryGetDirectMethod(
             typeof(global::ShootData),
@@ -168,10 +186,34 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
             & Il2CppLookup.TryGetDirectMethod(typeof(Physics), nameof(Physics.Linecast), new[] { typeof(Vector3), typeof(Vector3), typeof(int), typeof(QueryTriggerInteraction) }, out IntPtr lcMi, out IntPtr lcFn, guardErrors)
             & Il2CppLookup.TryGetDirectMethod(typeof(global::ShootData), nameof(global::ShootData.EndShoot), Type.EmptyTypes, out IntPtr endShootMi, out IntPtr endShootFn, guardErrors);
 
-        bool shootAuxOk = Il2CppLookup.TryGetDirectMethod(
-            typeof(global::ShootData), nameof(global::ShootData.Shoot), Type.EmptyTypes, out _, out IntPtr shootPtr, guardErrors);
-        bool manualAuxOk = Il2CppLookup.TryGetDirectMethod(
-            typeof(global::ShootData), nameof(global::ShootData.ManualUpdate), Type.EmptyTypes, out _, out IntPtr manualPtr, guardErrors);
+        bool shootPatched = Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.Shoot), Type.EmptyTypes, out string shootOwners);
+        bool manualPatched = Il2CppLookup.IsHarmonyPatched(typeof(global::ShootData), nameof(global::ShootData.ManualUpdate), Type.EmptyTypes, out string manualOwners);
+
+        IntPtr shootPtr = IntPtr.Zero;
+        bool shootAuxOk = false;
+        if (shootPatched)
+        {
+            _shootAuxYielded = true;
+            Il2CppLookup.RecordYieldedSubHook("ShootData.Shoot", shootOwners);
+        }
+        else
+        {
+            shootAuxOk = Il2CppLookup.TryGetDirectMethod(
+                typeof(global::ShootData), nameof(global::ShootData.Shoot), Type.EmptyTypes, out _, out shootPtr, guardErrors);
+        }
+
+        IntPtr manualPtr = IntPtr.Zero;
+        bool manualAuxOk = false;
+        if (manualPatched)
+        {
+            _manualAuxYielded = true;
+            Il2CppLookup.RecordYieldedSubHook("ShootData.ManualUpdate", manualOwners);
+        }
+        else
+        {
+            manualAuxOk = Il2CppLookup.TryGetDirectMethod(
+                typeof(global::ShootData), nameof(global::ShootData.ManualUpdate), Type.EmptyTypes, out _, out manualPtr, guardErrors);
+        }
 
         bool muzzleGuardOk =
             (fcKlass != IntPtr.Zero || aiFcKlass != IntPtr.Zero)
@@ -249,15 +291,19 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
                     NativeSimd.perfopt_ff_hook_set_guard_config(&cfg);
                     _muzzleGuardReady = true;
                 }
-                if (shootAuxOk && manualAuxOk && shootPtr != IntPtr.Zero && manualPtr != IntPtr.Zero)
+                nuint reqShoot = (shootAuxOk && shootPtr != IntPtr.Zero) ? (nuint)shootPtr : 0;
+                nuint reqManual = (manualAuxOk && manualPtr != IntPtr.Zero) ? (nuint)manualPtr : 0;
+                if (reqShoot != 0 || reqManual != 0)
                 {
-                    _auxHooksInstalled = NativeSimd.perfopt_ff_aux_hooks_install((nuint)shootPtr, (nuint)manualPtr) != 0;
+                    _auxHooksInstalled = NativeSimd.perfopt_ff_aux_hooks_install(reqShoot, reqManual) != 0;
                     if (!_auxHooksInstalled)
                     {
-                        guardErrors.Add($"AuxGuard prologue signature mismatch (Shoot=0x{shootPtr:X}, ManualUpdate=0x{manualPtr:X})");
+                        guardErrors.Add($"AuxGuard prologue signature mismatch (Shoot=0x{reqShoot:X}, ManualUpdate=0x{reqManual:X})");
                     }
                     else
                     {
+                        _shootAuxInstalled = reqShoot != 0;
+                        _manualAuxInstalled = reqManual != 0;
                         RegisterCodeCaves();
                     }
                 }
@@ -265,8 +311,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
             logInstalled: () =>
             {
                 GetStats(out _, out _, out _, out nuint site);
-                Plugin.Log?.LogInfo($"[BotCombatRayNativeOpt] Installed native x64 CheckFriendlyFire cache at 0x{site:X} (MaxAge={_maxAgeFrames}f, Clear0Frame=True, PreSync={(syncOk && syncFn != IntPtr.Zero)}, MuzzleGuard={_muzzleGuardReady}, AuxGuards={_auxHooksInstalled}, Enabled={initialEnabled}).");
-                if ((!_muzzleGuardReady || !_auxHooksInstalled) && guardErrors.Count > 0)
+                Plugin.Log?.LogInfo($"[BotCombatRayNativeOpt] Installed native x64 CheckFriendlyFire cache at 0x{site:X} (MaxAge={_maxAgeFrames}f, Clear0Frame=True, PreSync={(syncOk && syncFn != IntPtr.Zero)}, MuzzleGuard={_muzzleGuardReady}, AuxShoot={(_shootAuxInstalled ? "ok" : (_shootAuxYielded ? "yielded" : "off"))}, AuxManual={(_manualAuxInstalled ? "ok" : (_manualAuxYielded ? "yielded" : "off"))}, Enabled={initialEnabled}).");
+                if ((!_muzzleGuardReady || (!_auxHooksInstalled && (!_shootAuxYielded || !_manualAuxYielded))) && guardErrors.Count > 0)
                 {
                     Plugin.Log?.LogWarning($"[BotCombatRayNativeOpt] Guard fallback detail: {string.Join("; ", guardErrors)}");
                 }
