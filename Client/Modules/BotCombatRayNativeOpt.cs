@@ -24,8 +24,6 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     private bool _manualAuxYielded;
     private bool _shootCaveRegistered;
     private bool _manualCaveRegistered;
-    private System.Reflection.MethodBase _shootMethod;
-    private System.Reflection.MethodBase _manualMethod;
 
     public static BotCombatRayNativeOpt Instance { get; } = new();
     public static IPerfOptModule Module => Instance;
@@ -50,22 +48,6 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
         _manualAuxInstalled = false;
     }
     protected override void ResetNativeCache() => NativeSimd.perfopt_ff_cache_reset();
-
-    protected override bool CheckLateHarmonyYield()
-    {
-        if (base.CheckLateHarmonyYield()) return true;
-        if (_shootAuxInstalled && _shootMethod != null && Il2CppLookup.IsHarmonyPatched(_shootMethod, out string shootOwners))
-        {
-            ForceLateYield("ShootData.Shoot", shootOwners);
-            return true;
-        }
-        if (_manualAuxInstalled && _manualMethod != null && Il2CppLookup.IsHarmonyPatched(_manualMethod, out string manualOwners))
-        {
-            ForceLateYield("ShootData.ManualUpdate", manualOwners);
-            return true;
-        }
-        return false;
-    }
 
     public override void SetRaidActive(bool inRaid)
     {
@@ -130,8 +112,6 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
         _manualAuxInstalled = false;
         _shootAuxYielded = false;
         _manualAuxYielded = false;
-        _shootMethod = null;
-        _manualMethod = null;
         DeferInstall(initialEnabled, InstallDeferred);
     }
 
@@ -335,8 +315,8 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
                     {
                         _shootAuxInstalled = reqShoot != 0;
                         _manualAuxInstalled = reqManual != 0;
-                        if (_shootAuxInstalled) _shootMethod = shootMethod;
-                        if (_manualAuxInstalled) _manualMethod = manualMethod;
+                        if (_shootAuxInstalled) AddExtraPrologueLateGuard(shootMethod, "ShootData.Shoot");
+                        if (_manualAuxInstalled) AddExtraPrologueLateGuard(manualMethod, "ShootData.ManualUpdate");
                         RegisterCodeCaves();
                     }
                 }

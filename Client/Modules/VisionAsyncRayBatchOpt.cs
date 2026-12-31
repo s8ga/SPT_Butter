@@ -25,19 +25,26 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     private const int BatchCapacity = 256;
 
-    private static bool _deferPending;
-    private static bool _installed;
-    private static bool _yielded;
-    private static bool _lateYielded;
-    private static MethodBase _doCastMethod;
-    private static bool _caveRegistered;
+    private static readonly NativeHookGroup Hooks = new();
+    private static readonly NativeHookSlot _visionSlot = Hooks.AddSlot(
+        "EnemyPartVision.DoCastAndCacheObstacles",
+        en => NativeSimd.perfopt_vision_hook_set_enabled(en ? 1 : 0),
+        NativeSimd.perfopt_vision_hook_uninstall,
+        resetCacheFn: NativeSimd.perfopt_vision_batch_reset,
+        onLateYieldFn: () =>
+        {
+            _userEnabled = false;
+            _raidActive = false;
+            CompletePendingWithoutPublish();
+        },
+        caves: ("VisionDoCastBatchStub", NativeSimd.perfopt_vision_hook_get_cave));
+
     private static bool _raidActive;
     private static volatile bool _userEnabled = true;
     private static volatile bool _presetBypass;
-    private static string _healthDetail = "uninitialized";
     private static string _navProbeResult = "not_probed";
 
-    private static bool EffectiveEnabled => _userEnabled && !_presetBypass && !_lateYielded;
+    private static bool EffectiveEnabled => _userEnabled && !_presetBypass && !_visionSlot.IsLateYielded;
 
     // Persistent double-buffered NativeArrays (never reallocated per frame) with cached raw pointers (zero IL2CPP interop per ray)
     private static bool _nativeArraysAllocated;
@@ -73,7 +80,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         {
             if (_userEnabled == value) return;
             _userEnabled = value;
-            if (value && _installed)
+            if (value && _visionSlot.IsLocallyInstalled)
             {
                 EnsureNativeArrays();
                 PerfOptFrameDriver.EnsureLateDriverAttached();
@@ -89,94 +96,68 @@ internal static unsafe class VisionAsyncRayBatchOpt
         if (bypass)
         {
             CompletePendingWithoutPublish();
-            if (_installed) NativeSimd.perfopt_vision_batch_reset();
+            if (_visionSlot.IsLocallyInstalled) NativeSimd.perfopt_vision_batch_reset();
         }
         ApplyRuntimeState();
     }
 
-    public static bool IsHealthy => _deferPending || _installed || _yielded;
-    public static string HealthDetail => _healthDetail;
+    public static bool IsHealthy => Hooks.IsHealthy;
+    public static string HealthDetail => Hooks.HealthDetail;
     public static string NavProbeResult => _navProbeResult;
 
     public static void Initialize(bool initialEnabled)
     {
-        _installed = false;
-        _yielded = false;
-        _lateYielded = false;
-        _doCastMethod = null;
         _userEnabled = initialEnabled;
         ProbeNavMeshQueryFailClosed();
-        _deferPending = true;
-        _healthDetail = "deferred_post_chainloader";
+        Hooks.PrepareDeferred();
     }
 
     internal static void InstallDeferredNativeHooks()
     {
-        if (!_deferPending)
+        if (!Hooks.TryBeginDeferredInstall())
         {
             return;
         }
-        _deferPending = false;
 
         var errors = new List<string>();
-        bool fnOk = Il2CppLookup.TryResolvePrologueTarget(
+        bool ok = _visionSlot.InstallPrologue(
             typeof(global::EnemyPartVision),
             nameof(global::EnemyPartVision.DoCastAndCacheObstacles),
             new[] { typeof(EFT.BotOwner), typeof(LayerMask), typeof(Vector3), typeof(Vector3) },
-            "EnemyPartVision.DoCastAndCacheObstacles",
-            out MethodBase doCastMethod,
-            out _,
-            out IntPtr fnDoCast,
-            out _yielded,
-            out string yieldReason,
+            (fnDoCast, _, errs) =>
+            {
+                bool offsOk =
+                    Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("HasLineOfSight", out int offHasLos, errs)
+                    & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_botToTargetLineOfSight", out int offBotLos, errs)
+                    & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_grenadesCountAlongLine", out int offGrenades, errs)
+                    & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_smokeCollider", out int offSmoke, errs);
+                return offsOk && NativeSimd.perfopt_vision_hook_install(
+                    (nuint)fnDoCast, offHasLos, offBotLos, offGrenades, offSmoke) != 0;
+            },
+            "EnemyPartVision.DoCastAndCacheObstacles 14B prologue mismatch",
             errors);
 
-        if (_yielded)
+        if (!ok)
         {
-            _installed = false;
             _userEnabled = false;
-            _healthDetail = $"yielded ({yieldReason})";
-            return;
         }
-
-        bool offsOk =
-            Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("HasLineOfSight", out int offHasLos, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_botToTargetLineOfSight", out int offBotLos, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_grenadesCountAlongLine", out int offGrenades, errors)
-            & Il2CppLookup.TryGetFieldOffset<global::EnemyPartVision>("_smokeCollider", out int offSmoke, errors);
-
-        if (fnOk && offsOk && fnDoCast != IntPtr.Zero)
-        {
-            _installed = NativeSimd.perfopt_vision_hook_install(
-                (nuint)fnDoCast, offHasLos, offBotLos, offGrenades, offSmoke) != 0;
-            if (_installed)
-            {
-                _doCastMethod = doCastMethod;
-            }
-            else
-            {
-                errors.Add("EnemyPartVision.DoCastAndCacheObstacles 14B prologue mismatch");
-            }
-        }
-
-        if (_installed && _userEnabled)
+        else if (_userEnabled)
         {
             EnsureNativeArrays();
             PerfOptFrameDriver.EnsureLateDriverAttached();
         }
 
         ApplyRuntimeState();
-        TryRegisterCodeCavesWithTelemetry();
-        _healthDetail = _installed ? "ok" : string.Join("; ", errors);
-        if (_installed)
+        Hooks.FinalizeInstall(errors);
+        if (ok)
         {
             nuint site = 0;
             NativeSimd.perfopt_vision_hook_get_stats(null, null, null, null, null, &site);
             Plugin.Log?.LogInfo($"[VisionAsyncRayBatchOpt] Installed (DoCastAndCacheObstacles=0x{site:X}, Cap={BatchCapacity}, Enabled={_userEnabled}, {_navProbeResult}).");
         }
-        else
+        else if (!_visionSlot.IsYielded)
         {
-            Plugin.Log?.LogWarning($"[UpgradeCheck] [vision_async_batch] Failed init: {_healthDetail}");
+            Plugin.Log?.LogWarning($"[UpgradeCheck] [vision_async_batch] Failed init: {Hooks.HealthDetail}");
         }
     }
 
@@ -199,25 +180,15 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     public static void SetRaidActive(bool active)
     {
-        if (active && _installed && !_lateYielded && _doCastMethod != null
-            && Il2CppLookup.IsHarmonyPatched(_doCastMethod, out string lateOwners))
+        if (active && Hooks.CheckRaidEnterLateYields())
         {
-            _lateYielded = true;
-            _yielded = true;
-            _userEnabled = false;
-            _raidActive = false;
-            _healthDetail = $"late-yielded ({lateOwners})";
-            CompletePendingWithoutPublish();
-            NativeSimd.perfopt_vision_batch_reset();
-            NativeSimd.perfopt_vision_hook_set_enabled(0);
-            Il2CppLookup.RecordYieldedSubHook("EnemyPartVision.DoCastAndCacheObstacles", $"late:{lateOwners}");
             return;
         }
         _raidActive = active;
         if (!active)
         {
             CompletePendingWithoutPublish();
-            if (_installed) NativeSimd.perfopt_vision_batch_reset();
+            if (_visionSlot.IsLocallyInstalled) NativeSimd.perfopt_vision_batch_reset();
         }
         ApplyRuntimeState();
     }
@@ -230,7 +201,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     internal static void OnRaidLateUpdate(int frame)
     {
-        if (!_raidActive || !EffectiveEnabled || !_installed || !_nativeArraysAllocated || _hasPending || PerfOptFrameDriver.IsHeadless)
+        if (!_raidActive || !EffectiveEnabled || !_visionSlot.IsLocallyInstalled || !_nativeArraysAllocated || _hasPending || PerfOptFrameDriver.IsHeadless)
         {
             return;
         }
@@ -296,23 +267,11 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     public static void Shutdown()
     {
-        _deferPending = false;
         _userEnabled = false;
         _raidActive = false;
         CompletePendingWithoutPublish();
         ApplyRuntimeState();
-        if (_installed)
-        {
-            if (_lateYielded)
-            {
-                NativeSimd.perfopt_vision_hook_set_enabled(0);
-            }
-            else
-            {
-                NativeSimd.perfopt_vision_hook_uninstall();
-            }
-            _installed = false;
-        }
+        Hooks.ShutdownAll();
         DisposeNativeArrays();
     }
 
@@ -366,11 +325,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
 
     private static void ApplyRuntimeState()
     {
-        if (_installed)
-        {
-            NativeSimd.perfopt_vision_hook_set_enabled(
-                (_raidActive && EffectiveEnabled && !PerfOptFrameDriver.IsHeadless) ? 1 : 0);
-        }
+        _visionSlot.SetGate(_raidActive && EffectiveEnabled && !PerfOptFrameDriver.IsHeadless);
     }
 
     private static void EnsureNativeArrays()
@@ -401,14 +356,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         }
     }
 
-    public static void TryRegisterCodeCavesWithTelemetry()
-    {
-        NativeHookHelper.TryRegisterCave(
-            ref _caveRegistered,
-            _installed,
-            "VisionDoCastBatchStub",
-            NativeSimd.perfopt_vision_hook_get_cave);
-    }
+    public static void TryRegisterCodeCavesWithTelemetry() => Hooks.RegisterAllCaves();
 
     private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
@@ -416,7 +364,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         public bool Enabled { get => VisionAsyncRayBatchOpt.Enabled; set => VisionAsyncRayBatchOpt.Enabled = value; }
         public bool IsHealthy => VisionAsyncRayBatchOpt.IsHealthy;
         public string HealthDetail => VisionAsyncRayBatchOpt.HealthDetail;
-        public int ActiveNativeHookCount => (_installed && !_lateYielded) ? 1 : 0;
+        public int ActiveNativeHookCount => Hooks.ActiveNativeHookCount;
         public void SetRaidActive(bool inRaid) => VisionAsyncRayBatchOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => VisionAsyncRayBatchOpt.TryRegisterCodeCavesWithTelemetry();
         public void InstallDeferredNativeHooks() => VisionAsyncRayBatchOpt.InstallDeferredNativeHooks();
@@ -433,7 +381,7 @@ internal static unsafe class VisionAsyncRayBatchOpt
         {
             ulong elided = 0, syncExec = 0, enq = 0, wClear = 0, wBlk = 0;
             nuint site = 0;
-            if (_installed) NativeSimd.perfopt_vision_hook_get_stats(&elided, &syncExec, &enq, &wClear, &wBlk, &site);
+            if (_visionSlot.IsLocallyInstalled) NativeSimd.perfopt_vision_hook_get_stats(&elided, &syncExec, &enq, &wClear, &wBlk, &site);
             return new
             {
                 enabled = Enabled,

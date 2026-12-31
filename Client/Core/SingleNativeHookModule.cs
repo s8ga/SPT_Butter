@@ -26,18 +26,28 @@ internal enum NativeHookActivationMode
 /// </summary>
 internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
 {
-    private bool _installed;
-    private bool _yielded;
+    private NativeHookSlot _slot;
     private bool _deferPending;
-    private bool _lateYielded;
     private bool _inDeferredInstall;
     private Action _deferredInstall;
-    private MethodBase _guardedPrologueMethod;
-    private string _guardedHookLabel;
     private volatile bool _userEnabled;
     private volatile bool _presetBypass;
     private string _healthDetail = "uninitialized";
-    private bool _caveRegistered;
+
+    private NativeHookSlot Slot => _slot ??= new NativeHookSlot(
+        Id,
+        NativeSetEnabled,
+        NativeUninstall,
+        NativeIsInstalled,
+        ResetNativeCache,
+        onLateYieldFn: () =>
+        {
+            _userEnabled = false;
+            _healthDetail = $"late-yielded ({Slot.YieldReason})";
+        },
+        caves: (CaveName != null && GetCaveFn != null)
+            ? new[] { (CaveName, GetCaveFn) }
+            : Array.Empty<(string, NativeHookHelper.NativeGetCaveFn)>());
 
     public abstract string Id { get; }
     protected abstract string EnabledMutatorKey { get; }
@@ -47,14 +57,14 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     protected virtual string CaveName => null;
     protected virtual NativeHookHelper.NativeGetCaveFn GetCaveFn => null;
 
-    protected bool IsLocallyInstalled => _installed;
-    protected bool IsLateYielded => _lateYielded;
+    protected bool IsLocallyInstalled => Slot.IsLocallyInstalled;
+    protected bool IsLateYielded => Slot.IsLateYielded;
     protected bool UserEnabled => _userEnabled;
-    public bool Installed => _installed && NativeIsInstalled();
-    public bool Yielded => _yielded;
-    public bool IsHealthy => _deferPending || Installed || _yielded;
+    public bool Installed => Slot.IsNativeInstalled;
+    public bool Yielded => Slot.IsYielded;
+    public bool IsHealthy => _deferPending || Slot.IsHealthy;
     public string HealthDetail => _healthDetail;
-    public virtual int ActiveNativeHookCount => (Installed && !_lateYielded) ? 1 : 0;
+    public virtual int ActiveNativeHookCount => Slot.ActiveNativeHookCount;
 
     protected abstract bool NativeIsInstalled();
     protected abstract void NativeSetEnabled(bool enabled);
@@ -67,12 +77,12 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     public bool Enabled
     {
         get => ActivationMode == NativeHookActivationMode.LoadTimeOnly
-            ? (Installed && !_lateYielded && NativeIsPatched())
-            : (Installed && !_lateYielded && _userEnabled && !_presetBypass);
+            ? (Installed && !IsLateYielded && NativeIsPatched())
+            : (Installed && !IsLateYielded && _userEnabled && !_presetBypass);
         set
         {
             _userEnabled = value;
-            if (!_installed || _lateYielded)
+            if (!IsLocallyInstalled || IsLateYielded)
             {
                 return;
             }
@@ -80,16 +90,12 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
             switch (ActivationMode)
             {
                 case NativeHookActivationMode.AlwaysArmed:
-                    NativeSetEnabled(value && !_presetBypass);
+                    Slot.SetGate(value && !_presetBypass);
                     break;
 
                 case NativeHookActivationMode.RaidScoped:
                     bool active = value && !_presetBypass && PerfOptFrameDriver.IsInRaid && !(DisableInHeadless && PerfOptFrameDriver.IsHeadless);
-                    NativeSetEnabled(active);
-                    if (!active)
-                    {
-                        ResetNativeCache();
-                    }
+                    Slot.SetGate(active, resetCacheOnDisable: true);
                     break;
 
                 case NativeHookActivationMode.LoadTimeOnly:
@@ -102,7 +108,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
                         Plugin.Log?.LogWarning($"[{LogTag}] Load-time in-place patch; skipping unsafe mid-raid .text rewrite (change config and restart to toggle).");
                         return;
                     }
-                    NativeSetEnabled(value);
+                    Slot.SetGate(value);
                     break;
             }
         }
@@ -112,29 +118,21 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     {
         if (_presetBypass == bypass) return;
         _presetBypass = bypass;
-        if (!_installed || _lateYielded || ActivationMode == NativeHookActivationMode.LoadTimeOnly) return;
+        if (!IsLocallyInstalled || IsLateYielded || ActivationMode == NativeHookActivationMode.LoadTimeOnly) return;
 
         bool active = _userEnabled && !_presetBypass
             && (ActivationMode == NativeHookActivationMode.AlwaysArmed || PerfOptFrameDriver.IsInRaid)
             && !(DisableInHeadless && PerfOptFrameDriver.IsHeadless);
-        NativeSetEnabled(active);
-        if (!active)
-        {
-            ResetNativeCache();
-        }
+        Slot.SetGate(active, resetCacheOnDisable: true);
     }
 
     protected void DeferInstall(bool initialEnabled, Action installAction)
     {
+        Slot.Reset();
         _userEnabled = initialEnabled;
-        _installed = false;
-        _yielded = false;
-        _lateYielded = false;
         _deferPending = true;
         _healthDetail = "deferred_post_chainloader";
         _deferredInstall = installAction;
-        _guardedPrologueMethod = null;
-        _guardedHookLabel = null;
     }
 
     public void InstallDeferredNativeHooks()
@@ -158,43 +156,20 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     }
 
     protected void BindPrologueLateGuard(MethodBase method, string hookLabel)
-    {
-        _guardedPrologueMethod = method;
-        _guardedHookLabel = hookLabel;
-    }
+        => Slot.AddLateGuard(method, hookLabel);
+
+    protected void AddExtraPrologueLateGuard(MethodBase method, string hookLabel)
+        => Slot.AddLateGuard(method, hookLabel);
 
     protected void ForceLateYield(string hookLabel, string lateOwners)
-    {
-        if (_lateYielded)
-        {
-            return;
-        }
-        _lateYielded = true;
-        _yielded = true;
-        _userEnabled = false;
-        _healthDetail = $"late-yielded ({lateOwners})";
-        if (_installed)
-        {
-            NativeSetEnabled(false);
-            ResetNativeCache();
-        }
-        Il2CppLookup.RecordYieldedSubHook(hookLabel ?? Id, $"late:{lateOwners}");
-    }
+        => Slot.ForceLateYield(hookLabel, lateOwners);
 
     protected virtual bool CheckLateHarmonyYield()
-    {
-        if (_installed && !_lateYielded && _guardedPrologueMethod != null
-            && Il2CppLookup.IsHarmonyPatched(_guardedPrologueMethod, out string lateOwners))
-        {
-            ForceLateYield(_guardedHookLabel ?? Id, lateOwners);
-            return true;
-        }
-        return _lateYielded;
-    }
+        => Slot.CheckLateHarmonyYield();
 
     public virtual void SetRaidActive(bool inRaid)
     {
-        if (!_installed)
+        if (!IsLocallyInstalled)
         {
             return;
         }
@@ -202,29 +177,23 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         {
             return;
         }
-        if (_lateYielded || ActivationMode != NativeHookActivationMode.RaidScoped)
+        if (IsLateYielded || ActivationMode != NativeHookActivationMode.RaidScoped)
         {
             return;
         }
 
         ResetNativeCache();
         bool active = _userEnabled && !_presetBypass && inRaid && !(DisableInHeadless && PerfOptFrameDriver.IsHeadless);
-        NativeSetEnabled(active);
+        Slot.SetGate(active);
     }
 
-    public virtual void RegisterCodeCaves()
-    {
-        if (CaveName != null && GetCaveFn != null)
-        {
-            NativeHookHelper.TryRegisterCave(ref _caveRegistered, _installed, CaveName, GetCaveFn);
-        }
-    }
+    public virtual void RegisterCodeCaves() => Slot.RegisterCaves();
 
     public virtual void OnRaidUpdate(int frame) { }
 
     public virtual void OnRaidExit()
     {
-        if (_installed)
+        if (IsLocallyInstalled)
         {
             ResetNativeCache();
         }
@@ -234,18 +203,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     {
         _deferPending = false;
         _deferredInstall = null;
-        if (_installed)
-        {
-            if (_lateYielded)
-            {
-                NativeSetEnabled(false);
-            }
-            else
-            {
-                NativeUninstall();
-            }
-            _installed = false;
-        }
+        Slot.Shutdown();
     }
 
     public void RegisterMutators(PerfOptMutatorTable mutators)
@@ -256,8 +214,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
 
     protected void FailInstall(string detail)
     {
-        _installed = false;
-        _yielded = false;
+        Slot.Reset();
         _deferPending = false;
         _healthDetail = detail;
         Plugin.Log?.LogWarning($"[UpgradeCheck] [{Id}] {detail}; skipped safely.");
@@ -265,8 +222,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
 
     protected void YieldInstall(string hookName, string reason = "external Harmony patch")
     {
-        _installed = false;
-        _yielded = true;
+        Slot.MarkYielded(reason);
         _deferPending = false;
         _userEnabled = false;
         _healthDetail = $"yielded ({reason})";
@@ -277,7 +233,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     {
         if (!NativeHookHelper.TryGetUnityTextSection(Id, out textBase, out textSize, out string err))
         {
-            _installed = false;
+            Slot.Reset();
             _healthDetail = err;
             return false;
         }
@@ -297,7 +253,6 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
             return false;
         }
 
-        _installed = true;
         _deferPending = false;
         _healthDetail = "ok";
         if (!_inDeferredInstall)
@@ -306,11 +261,11 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         }
         bool userEnabled = _userEnabled;
         applyInitialParams?.Invoke();
+        Slot.MarkInstalled();
         bool active = ActivationMode == NativeHookActivationMode.RaidScoped
             ? (userEnabled && !_presetBypass && PerfOptFrameDriver.IsInRaid && !(DisableInHeadless && PerfOptFrameDriver.IsHeadless))
             : (userEnabled && !_presetBypass);
-        NativeSetEnabled(active);
-        RegisterCodeCaves();
+        Slot.SetGate(active);
         logInstalled?.Invoke();
         return true;
     }

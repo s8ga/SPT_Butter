@@ -33,76 +33,81 @@ internal static unsafe class PhysicsSimOpt
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern IntPtr RtlLookupFunctionEntry(ulong controlPc, out ulong imageBase, IntPtr historyTable);
 
-    private static bool _deferPending;
-    private static bool _installed;
-    private static bool _yielded;
-    private static bool _lateYielded;
-    private static MethodBase _simMethod;
-    private static MethodBase _suppMethod;
-    private static bool _simCaveRegistered;
-    private static bool _suppCaveRegistered;
+    private static readonly NativeHookGroup Hooks = new();
+    private static readonly NativeHookSlot _simSlot = Hooks.AddSlot(
+        "PhysicsExtensions.Simulation.Update",
+        en => NativeSimd.perfopt_phys_sim_hook_set_enabled(en ? 1 : 0),
+        NativeSimd.perfopt_phys_sim_hook_uninstall,
+        resetCacheFn: () => NativeSimd.perfopt_phys_sim_set_raid_active(0),
+        onLateYieldFn: () => _enabled = false,
+        customHookCountFn: () => 2,
+        caves: new[]
+        {
+            ("PhysSimGateNativeStub", (NativeHookHelper.NativeGetCaveFn)NativeSimd.perfopt_phys_sim_hook_get_cave),
+            ("SupportRbTrackNativeStub", (NativeHookHelper.NativeGetCaveFn)NativeSimd.perfopt_phys_sim_supp_get_cave)
+        });
+
     private static volatile bool _enabled = true;
     private static int _targetHz = 55;
     private static int _freshNearTargetHz = 60;
     private static bool _sleepSkipEnabled = true;
     private static int _freshGraceMs = 650;
-    private static string _healthDetail = "uninitialized";
 
     public static IPerfOptModule Module { get; } = new ModuleAdapter();
-    public static bool IsHealthy => _deferPending || _installed || _yielded;
-    public static string HealthDetail => _healthDetail;
+    public static bool IsHealthy => Hooks.IsHealthy;
+    public static string HealthDetail => Hooks.HealthDetail;
 
     public static bool Enabled
     {
-        get => _enabled && !_lateYielded;
+        get => _enabled && !_simSlot.IsLateYielded;
         set
         {
             if (_enabled == value) return;
             _enabled = value;
-            if (_installed && !_lateYielded) NativeSimd.perfopt_phys_sim_hook_set_enabled((_enabled && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
+            _simSlot.SetGate(_enabled && PerfOptFrameDriver.IsInRaid);
         }
     }
 
     public static int TargetHz
     {
-        get => _installed ? NativeSimd.perfopt_phys_sim_get_target_hz() : _targetHz;
+        get => _simSlot.IsLocallyInstalled ? NativeSimd.perfopt_phys_sim_get_target_hz() : _targetHz;
         set
         {
             int c = Math.Clamp(value, 0, 240);
             _targetHz = c;
-            if (_installed) NativeSimd.perfopt_phys_sim_set_target_hz(c);
+            if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_target_hz(c);
         }
     }
 
     public static int FreshNearTargetHz
     {
-        get => _installed ? NativeSimd.perfopt_phys_sim_get_fresh_near_hz() : _freshNearTargetHz;
+        get => _simSlot.IsLocallyInstalled ? NativeSimd.perfopt_phys_sim_get_fresh_near_hz() : _freshNearTargetHz;
         set
         {
             int c = Math.Clamp(value, 0, 240);
             _freshNearTargetHz = c;
-            if (_installed) NativeSimd.perfopt_phys_sim_set_fresh_near_hz(c);
+            if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_fresh_near_hz(c);
         }
     }
 
     public static bool SleepSkipEnabled
     {
-        get => _installed ? NativeSimd.perfopt_phys_sim_get_sleep_skip() != 0 : _sleepSkipEnabled;
+        get => _simSlot.IsLocallyInstalled ? NativeSimd.perfopt_phys_sim_get_sleep_skip() != 0 : _sleepSkipEnabled;
         set
         {
             _sleepSkipEnabled = value;
-            if (_installed) NativeSimd.perfopt_phys_sim_set_sleep_skip(value ? 1 : 0);
+            if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_sleep_skip(value ? 1 : 0);
         }
     }
 
     public static int FreshGraceMs
     {
-        get => _installed ? NativeSimd.perfopt_phys_sim_get_fresh_grace_ms() : _freshGraceMs;
+        get => _simSlot.IsLocallyInstalled ? NativeSimd.perfopt_phys_sim_get_fresh_grace_ms() : _freshGraceMs;
         set
         {
             int c = Math.Clamp(value, 0, 5000);
             _freshGraceMs = c;
-            if (_installed) NativeSimd.perfopt_phys_sim_set_fresh_grace_ms(c);
+            if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_fresh_grace_ms(c);
         }
     }
 
@@ -175,27 +180,20 @@ internal static unsafe class PhysicsSimOpt
 
     public static void Initialize(bool initialEnabled, int targetHz, bool sleepSkipEnabled, int freshGraceMs, int freshNearTargetHz = 60)
     {
-        _installed = false;
-        _yielded = false;
-        _lateYielded = false;
-        _simMethod = null;
-        _suppMethod = null;
         _enabled = initialEnabled;
         _targetHz = Math.Clamp(targetHz, 0, 240);
         _freshNearTargetHz = Math.Clamp(freshNearTargetHz, 0, 240);
         _sleepSkipEnabled = sleepSkipEnabled;
         _freshGraceMs = Math.Clamp(freshGraceMs, 0, 5000);
-        _deferPending = true;
-        _healthDetail = "deferred_post_chainloader";
+        Hooks.PrepareDeferred();
     }
 
     internal static void InstallDeferredNativeHooks()
     {
-        if (!_deferPending)
+        if (!Hooks.TryBeginDeferredInstall())
         {
             return;
         }
-        _deferPending = false;
 
         var errors = new List<string>();
         bool okSimUpd = Il2CppLookup.TryResolvePrologueTarget(
@@ -224,10 +222,9 @@ internal static unsafe class PhysicsSimOpt
 
         if (simYielded || suppYielded)
         {
-            _installed = false;
-            _yielded = true;
+            _simSlot.MarkYielded(simYielded ? simReason : suppReason);
             _enabled = false;
-            _healthDetail = $"yielded ({(simYielded ? simReason : suppReason)})";
+            Hooks.FinalizeInstall(errors);
             return;
         }
 
@@ -235,10 +232,9 @@ internal static unsafe class PhysicsSimOpt
 
         if (!okSimUpd || !okPhysSim || !okSupp || fnSimUpdate == IntPtr.Zero || fnPhysSim == IntPtr.Zero || fnSuppRb == IntPtr.Zero)
         {
-            _installed = false;
             _enabled = false;
-            _healthDetail = string.Join("; ", errors);
-            Plugin.Log?.LogWarning($"[UpgradeCheck] [physics_sim_opt] Missing targets ({_healthDetail}).");
+            Hooks.FinalizeInstall(errors);
+            Plugin.Log?.LogWarning($"[UpgradeCheck] [physics_sim_opt] Missing targets ({Hooks.HealthDetail}).");
             return;
         }
 
@@ -340,26 +336,26 @@ internal static unsafe class PhysicsSimOpt
             (nuint)fnPos,
             (nuint)miPos);
 
-        _installed = NativeSimd.perfopt_phys_sim_hook_install((nuint)fnSimUpdate, (nuint)fnPhysSim, (nuint)fnSuppRb) != 0;
-        if (!_installed)
+        bool installed = NativeSimd.perfopt_phys_sim_hook_install((nuint)fnSimUpdate, (nuint)fnPhysSim, (nuint)fnSuppRb) != 0;
+        if (!installed)
         {
             errors.Add("Simulation.Update SmoothSimulate tail-jmp or SupportRigidbody 10B prologue signature mismatch");
             _enabled = false;
-            _healthDetail = string.Join("; ", errors);
-            Plugin.Log?.LogWarning($"[UpgradeCheck] [physics_sim_opt] Native install failed ({_healthDetail}).");
+            Hooks.FinalizeInstall(errors);
+            Plugin.Log?.LogWarning($"[UpgradeCheck] [physics_sim_opt] Native install failed ({Hooks.HealthDetail}).");
             return;
         }
 
-        _simMethod = simMethod;
-        _suppMethod = suppMethod;
+        _simSlot.MarkInstalled();
+        _simSlot.AddLateGuard(simMethod, "PhysicsExtensions.Simulation.Update");
+        _simSlot.AddLateGuard(suppMethod, "PhysicsExtensions.UpdateController.SupportRigidbody");
         NativeSimd.perfopt_phys_sim_set_target_hz(_targetHz);
         NativeSimd.perfopt_phys_sim_set_fresh_near_hz(_freshNearTargetHz);
         NativeSimd.perfopt_phys_sim_set_sleep_skip(_sleepSkipEnabled ? 1 : 0);
         NativeSimd.perfopt_phys_sim_set_fresh_grace_ms(_freshGraceMs);
-        NativeSimd.perfopt_phys_sim_hook_set_enabled((_enabled && PerfOptFrameDriver.IsInRaid) ? 1 : 0);
-        TryRegisterCodeCavesWithTelemetry();
+        _simSlot.SetGate(_enabled && PerfOptFrameDriver.IsInRaid);
 
-        _healthDetail = $"ok (cosmetic_ranges={begins.Count})";
+        Hooks.FinalizeInstall(errors, okDetail: $"ok (cosmetic_ranges={begins.Count})");
         nuint simSite = 0, suppSite = 0;
         NativeSimd.perfopt_phys_sim_hook_get_stats(null, null, null, null, null, null, null, null, &simSite, &suppSite);
         Plugin.Log?.LogInfo($"[PhysicsSimOpt] Installed P0 native hooks (SimTail=0x{simSite:X}, SupportRb=0x{suppSite:X}, Hz={_targetHz}, RagdollHz={_freshNearTargetHz}, SleepSkip={_sleepSkipEnabled}, GraceMs={_freshGraceMs}, CosmeticRanges={begins.Count}, Enabled={_enabled}).");
@@ -367,63 +363,21 @@ internal static unsafe class PhysicsSimOpt
 
     internal static void SetRaidActive(bool inRaid)
     {
-        if (!_installed) return;
-        if (inRaid && !_lateYielded)
-        {
-            string lateLabel = null;
-            string lateOwners = null;
-            if (_simMethod != null && Il2CppLookup.IsHarmonyPatched(_simMethod, out string simOwners))
-            {
-                lateLabel = "PhysicsExtensions.Simulation.Update";
-                lateOwners = simOwners;
-            }
-            else if (_suppMethod != null && Il2CppLookup.IsHarmonyPatched(_suppMethod, out string suppOwners))
-            {
-                lateLabel = "PhysicsExtensions.UpdateController.SupportRigidbody";
-                lateOwners = suppOwners;
-            }
-            if (lateLabel != null)
-            {
-                _lateYielded = true;
-                _yielded = true;
-                _enabled = false;
-                _healthDetail = $"late-yielded ({lateOwners})";
-                NativeSimd.perfopt_phys_sim_hook_set_enabled(0);
-                NativeSimd.perfopt_phys_sim_set_raid_active(0);
-                Il2CppLookup.RecordYieldedSubHook(lateLabel, $"late:{lateOwners}");
-                return;
-            }
-        }
-        if (_lateYielded) return;
+        if (!_simSlot.IsLocallyInstalled) return;
+        if (inRaid && Hooks.CheckRaidEnterLateYields()) return;
+        if (_simSlot.IsLateYielded) return;
         NativeSimd.perfopt_phys_sim_set_raid_active(inRaid ? 1 : 0);
-        NativeSimd.perfopt_phys_sim_hook_set_enabled((_enabled && inRaid) ? 1 : 0);
+        _simSlot.SetGate(_enabled && inRaid);
     }
 
     public static void Shutdown()
     {
-        _deferPending = false;
         _enabled = false;
-        if (_installed)
-        {
-            if (_lateYielded)
-            {
-                NativeSimd.perfopt_phys_sim_hook_set_enabled(0);
-                NativeSimd.perfopt_phys_sim_set_raid_active(0);
-            }
-            else
-            {
-                NativeSimd.perfopt_phys_sim_hook_uninstall();
-            }
-            _installed = false;
-        }
+        Hooks.ShutdownAll();
         NativeSimd.perfopt_phys_sim_set_gameworld(0);
     }
 
-    private static void TryRegisterCodeCavesWithTelemetry()
-    {
-        NativeHookHelper.TryRegisterCave(ref _simCaveRegistered, _installed, "PhysSimGateNativeStub", NativeSimd.perfopt_phys_sim_hook_get_cave);
-        NativeHookHelper.TryRegisterCave(ref _suppCaveRegistered, _installed, "SupportRbTrackNativeStub", NativeSimd.perfopt_phys_sim_supp_get_cave);
-    }
+    private static void TryRegisterCodeCavesWithTelemetry() => Hooks.RegisterAllCaves();
 
     private sealed class ModuleAdapter : IPerfOptModule, IRaidScopedHook, ICodeCaveProvider, IDeferredNativeHookModule
     {
@@ -431,7 +385,7 @@ internal static unsafe class PhysicsSimOpt
         public bool Enabled { get => PhysicsSimOpt.Enabled; set => PhysicsSimOpt.Enabled = value; }
         public bool IsHealthy => PhysicsSimOpt.IsHealthy;
         public string HealthDetail => PhysicsSimOpt.HealthDetail;
-        public int ActiveNativeHookCount => (_installed && !_lateYielded) ? 2 : 0;
+        public int ActiveNativeHookCount => Hooks.ActiveNativeHookCount;
         public void SetRaidActive(bool inRaid) => PhysicsSimOpt.SetRaidActive(inRaid);
         public void RegisterCodeCaves() => PhysicsSimOpt.TryRegisterCodeCavesWithTelemetry();
         public void InstallDeferredNativeHooks() => PhysicsSimOpt.InstallDeferredNativeHooks();
@@ -440,7 +394,7 @@ internal static unsafe class PhysicsSimOpt
 
         public void OnRaidUpdate(int frame)
         {
-            if (!_installed || _lateYielded) return;
+            if (!_simSlot.IsActiveInstalled) return;
             if (PerfOptFrameDriver.HasCamera)
             {
                 Vector3 p = PerfOptFrameDriver.CameraPosition;
@@ -465,7 +419,7 @@ internal static unsafe class PhysicsSimOpt
         {
             ulong exec = 0, hzSk = 0, slpSk = 0, exF = 0, grF = 0, fnF = 0, supEv = 0, supEx = 0;
             nuint simSite = 0, suppSite = 0;
-            if (_installed)
+            if (_simSlot.IsLocallyInstalled)
             {
                 NativeSimd.perfopt_phys_sim_hook_get_stats(&exec, &hzSk, &slpSk, &exF, &grF, &fnF, &supEv, &supEx, &simSite, &suppSite);
             }
