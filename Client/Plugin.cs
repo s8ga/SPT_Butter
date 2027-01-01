@@ -206,10 +206,6 @@ public sealed class Plugin : BasePlugin
             "Maximum cache age in frames for native BotMover.CastFromPos ground raycast cache.");
         ConfigEntry<float> cfgBotCastMaxXzDist = BindAdv("4. Physics", "BotCastMaxXzDist", 0.25f,
             "Maximum XZ drift (meters) for native BotMover.CastFromPos ground raycast cache.");
-        ConfigEntry<bool> cfgBotCombatRayNative = BindAdv("4. Physics", "EnableBotCombatRayNativeCache", true,
-            "Install zero-marshaling native x64 cache on ShootData.CheckFriendlyFire linecasts (Pillar 2 Phase 2).");
-        ConfigEntry<int> cfgBotCombatFfMaxAge = BindAdv("4. Physics", "BotCombatFfMaxAgeFrames", 2,
-            "Maximum cache age in frames for blocked (hold-fire) ShootData.CheckFriendlyFire hits; clear-to-shoot results are never cached across frames.");
         ConfigEntry<bool> cfgOverlapLnNative = BindAdv("4. Physics", "EnableOverlapLnNativeCache", true,
             "Install zero-marshaling native x64 spatial+direction cache on FirearmController.OverlapLn (LocalPlayer clear-only <=1.5cm/1.6deg/3f, AI <=8cm/5.7deg/12f).");
         ConfigEntry<int> cfgOverlapLnLocalMaxAge = BindAdv("4. Physics", "OverlapLnLocalMaxAgeFrames", 3,
@@ -272,6 +268,8 @@ public sealed class Plugin : BasePlugin
             "Wave 6 (P0): Wall-clock Hz cap and dormant all-sleeping early-out for PhysicsExtensions+Simulation.Update (exempts vehicles, airdrops, tripwires, broken doors, grenades, and fresh near-camera death ragdolls during fall).");
         ConfigEntry<int> cfgPhysSimTargetHz = BindAdv("4. Physics", "PhysicsSimTargetHz", 55,
             "Wave 6 (P0): Target simulation Hz for settled/distant cosmetic rigidbodies after the fresh-fall grace window (0 = uncapped).");
+        ConfigEntry<int> cfgPhysSimPriorityHz = BindAdv("4. Physics", "PhysicsSimPriorityTargetHz", 65,
+            "Wave 7A: High-priority simulation Hz cap for active grenades, near-camera vehicles (<=45m), and non-cosmetic exempt rigidbodies (0 = uncapped; 65 Hz stays above Unity's 50 Hz physics tick while capping 100-160 Hz storms).");
         ConfigEntry<bool> cfgPhysSimSleepSkip = BindAdv("4. Physics", "PhysicsSimSleepSkip", true,
             "Wave 6 (P0): Elide full-scene Physics.Simulate when all tracked cosmetic rigidbodies are sleeping.");
         ConfigEntry<int> cfgPhysSimFreshGraceMs = BindAdv("4. Physics", "PhysicsSimFreshGraceMs", 650,
@@ -336,6 +334,10 @@ public sealed class Plugin : BasePlugin
                 null, advHidden));
         ConfigEntry<int> cfgLocalArmsSyncStride = BindAdv("4. Physics", "LocalArmsSyncStride", 0,
             "Wave 5: LocalPlayer ArmsLateUpdate Simulation.SyncTransforms cadence (0 = AutoEpoch: sync at most once per FixedUpdate physics tick + 0-frame PreShotSyncGuard; 1..8 = manual frame stride).");
+        ConfigEntry<int> cfgMaxShotSyncsPerFrame = BindAdv("4. Physics", "MaxShotSyncsPerFrame", 1,
+            new ConfigDescription(
+                "Wave 7A: Maximum pre-shot Physics.SyncTransforms barriers permitted per frame during gunfire bursts (1..4).",
+                new AcceptableValueRange<int>(1, 4), advTag));
         ConfigEntry<bool> cfgIdleModHooks = BindAdv("5. AI & World Loop", "EnableIdleModHookCoalescer", true,
             "Wave 3B.1: Suppress idle in-raid SPTushonka.Debugging NoclipCommand.LateUpdatePatch detours with 0-frame noclip wakeup.");
         ConfigEntry<bool> cfgSuppressDebugNoclip = BindAdv("5. AI & World Loop", "SuppressIdleDebugNoclip", true,
@@ -356,26 +358,41 @@ public sealed class Plugin : BasePlugin
             new ConfigDescription(
                 "Diagnostic sampler rate (0.0 = OFF, 0.0..1.0) cross-checking GroundRaycast/BotCast/OverlapCache hits against live PhysX.",
                 null, advTag));
-        ConfigEntry<bool> cfgFps3LowFix = Config.Bind("6. Diagnostics", "FixFps3OnePercentLow", true,
+
+        ConfigEntry<bool> cfgFps3LowFix = Config.Bind("7. Bonus & Misc", "FixFps3OnePercentLow", true,
             new ConfigDescription(
-                "Optional: fix console 'fps 3' 1% Low FPS counter (stuck at 0 in vanilla EFT 1.3.5) via a zero-alloc QPC sliding window without allocating the legacy graph Texture2D. Set false to unpatch completely with zero overhead."));
-        ConfigEntry<string> cfgFps3LowMode = Config.Bind("6. Diagnostics", "Fps3LowCalculationMode", "Percentile",
+                "Optional bonus feature: fix console 'fps 3' 1% Low FPS counter (stuck at 0 in vanilla EFT 1.3.5) via a zero-alloc QPC sliding window without allocating the legacy graph Texture2D. Set false to unpatch completely with zero overhead.",
+                null,
+                new ConfigurationManagerAttributes { Order = 30 }));
+        ConfigEntry<string> cfgFps3LowMode = Config.Bind("7. Bonus & Misc", "Fps3LowCalculationMode", "Percentile",
             new ConfigDescription(
                 "1% Low calculation mode for 'fps 3': Percentile = 99th-percentile frametime cutoff (RTSS/FrameView standard; ignores <1% isolated micro-hitches); TailAverage = CVaR 0.99 mean of the slowest 1% frames (strict hitch detector).",
-                new AcceptableValueList<string>("Percentile", "TailAverage")));
-        ConfigEntry<float> cfgFps3LowWindowSec = Config.Bind("6. Diagnostics", "Fps3LowWindowSeconds", 5.0f,
+                new AcceptableValueList<string>("Percentile", "TailAverage"),
+                new ConfigurationManagerAttributes { Order = 25 }));
+        ConfigEntry<float> cfgFps3LowWindowSec = Config.Bind("7. Bonus & Misc", "Fps3LowWindowSeconds", 5.0f,
             new ConfigDescription(
                 "Sliding time window (seconds) for the console 'fps 3' 1% Low FPS readout.",
-                new AcceptableValueRange<float>(1.0f, 60.0f)));
-        ConfigEntry<float> cfgFps3LowIgnoreHitchSec = BindAdv("6. Diagnostics", "Fps3LowIgnoreHitchSec", 2.0f,
+                new AcceptableValueRange<float>(1.0f, 60.0f),
+                new ConfigurationManagerAttributes { Order = 24 }));
+        ConfigEntry<float> cfgFps3LowIgnoreHitchSec = BindAdv("7. Bonus & Misc", "Fps3LowIgnoreHitchSec", 2.0f,
             new ConfigDescription(
                 "Skip single-frame stalls longer than this threshold (seconds) so loading/Alt-Tab freezes do not pollute the 'fps 3' 1% Low window.",
                 new AcceptableValueRange<float>(0.25f, 10.0f),
                 advTag));
-        ConfigEntry<float> cfgFps3LowUpdateIntervalSec = BindAdv("6. Diagnostics", "Fps3LowUpdateIntervalSec", 0.5f,
+        ConfigEntry<float> cfgFps3LowUpdateIntervalSec = BindAdv("7. Bonus & Misc", "Fps3LowUpdateIntervalSec", 0.5f,
             new ConfigDescription(
                 "Minimum recompute interval (seconds) for the console 'fps 3' 1% Low FPS readout.",
                 new AcceptableValueRange<float>(0.1f, 2.0f),
+                advTag));
+        ConfigEntry<bool> cfgAiFriendlyFireGuard = Config.Bind("7. Bonus & Misc", "EnableAiFriendlyFireGuard", false,
+            new ConfigDescription(
+                "Optional bonus feature (disabled by default): native x64 AI barrel/capsule friendly-fire guard and ShootData.CheckFriendlyFire linecast cache. Set false (default) for zero hooks installed and zero runtime overhead.",
+                null,
+                new ConfigurationManagerAttributes { Order = 10 }));
+        ConfigEntry<int> cfgBotCombatFfMaxAge = BindAdv("7. Bonus & Misc", "BotCombatFfMaxAgeFrames", 2,
+            new ConfigDescription(
+                "Maximum cache age in frames for blocked (hold-fire) ShootData.CheckFriendlyFire hits when EnableAiFriendlyFireGuard is enabled; clear-to-shoot results are never cached across frames.",
+                new AcceptableValueRange<int>(0, 16),
                 advTag));
 
         static int ParseCpuPolicy(string s) => s switch
@@ -459,7 +476,9 @@ public sealed class Plugin : BasePlugin
         PhysicsRaycastCacheOpt.Initialize(cfgPhysRaycastCache.Value, cfgRaycastCacheMaxAge.Value, cfgGroundFlatMaxXzDist.Value, cfgGroundRayTierAware.Value);
         SimpleCcNativeGroundOpt.Initialize(cfgSccNativeGround.Value, cfgSccGroundCache.Value);
         BotCastNativeOpt.Initialize(cfgBotCastNative.Value, cfgBotCastMaxAge.Value, cfgBotCastMaxXzDist.Value);
-        BotCombatRayNativeOpt.Initialize(cfgBotCombatRayNative.Value, cfgBotCombatFfMaxAge.Value);
+        BotCombatRayNativeOpt.Initialize(cfgAiFriendlyFireGuard.Value, cfgBotCombatFfMaxAge.Value);
+        cfgAiFriendlyFireGuard.SettingChanged += (_, _) => BotCombatRayNativeOpt.Instance.Enabled = cfgAiFriendlyFireGuard.Value;
+        cfgBotCombatFfMaxAge.SettingChanged += (_, _) => BotCombatRayNativeOpt.Instance.MaxAgeFrames = cfgBotCombatFfMaxAge.Value;
         OverlapLnNativeOpt.Initialize(cfgOverlapLnNative.Value, cfgOverlapLnLocalMaxAge.Value, cfgOverlapLnBotMaxAge.Value);
         AudioTickNativeOpt.Initialize(cfgAudioTickNative.Value, cfgAudioActiveHalfRate.Value);
         AudioSourceCullNativeOpt.Initialize(cfgAudioPosCache.Value, cfgAudioPosMaxAge.Value);
@@ -472,14 +491,18 @@ public sealed class Plugin : BasePlugin
         UnityCullLodOpt.Initialize(cfgUnityCullLod.Value, cfgUnityLodCalcJob.Value, cfgUnityCullFilter.Value, cfgUnityFrustumCull.Value);
         UnityHotpathOpt.Initialize(cfgUnityHotpath.Value, cfgUnityVisNodesDedup.Value, cfgUnityEntityIdCheck.Value, cfgUnityTransformDirty.Value, cfgUnityPlayableCreateFd.Value, cfgUnityJobSpin.Value, cfgUnityJobSpinCount.Value, cfgUnityVisNodesPrefetchMode.Value);
         BotsControllerOpt.Initialize(cfgBotsControllerOpt.Value, cfgHostilityStride.Value, cfgHostilityDeLinq.Value, cfgHostilityDirtyGate.Value, cfgHostilityFallbackMs.Value);
-        PhysicsSimOpt.Initialize(cfgPhysSimOpt.Value, cfgPhysSimTargetHz.Value, cfgPhysSimSleepSkip.Value, cfgPhysSimFreshGraceMs.Value, cfgDeathRagdollTargetHz.Value);
+        PhysicsSimOpt.Initialize(cfgPhysSimOpt.Value, cfgPhysSimTargetHz.Value, cfgPhysSimSleepSkip.Value, cfgPhysSimFreshGraceMs.Value, cfgDeathRagdollTargetHz.Value, cfgPhysSimPriorityHz.Value);
         cfgPhysSimOpt.SettingChanged += (_, _) => PhysicsSimOpt.Enabled = cfgPhysSimOpt.Value;
         cfgPhysSimTargetHz.SettingChanged += (_, _) => PhysicsSimOpt.TargetHz = cfgPhysSimTargetHz.Value;
+        cfgPhysSimPriorityHz.SettingChanged += (_, _) => PhysicsSimOpt.PriorityTargetHz = cfgPhysSimPriorityHz.Value;
         cfgDeathRagdollTargetHz.SettingChanged += (_, _) => PhysicsSimOpt.FreshNearTargetHz = cfgDeathRagdollTargetHz.Value;
         cfgPhysSimSleepSkip.SettingChanged += (_, _) => PhysicsSimOpt.SleepSkipEnabled = cfgPhysSimSleepSkip.Value;
         cfgPhysSimFreshGraceMs.SettingChanged += (_, _) => PhysicsSimOpt.FreshGraceMs = cfgPhysSimFreshGraceMs.Value;
         ArmorLogOpt.Initialize(cfgArmorLogOpt.Value);
         BotHearingPathOpt.Initialize(cfgBotHearingPath.Value, cfgHearingMaxPaths.Value, cfgHearingFrameBudgetUs.Value);
+        cfgBotHearingPath.SettingChanged += (_, _) => BotHearingPathOpt.Enabled = cfgBotHearingPath.Value;
+        cfgHearingMaxPaths.SettingChanged += (_, _) => BotHearingPathOpt.MaxPathsPerFrame = cfgHearingMaxPaths.Value;
+        cfgHearingFrameBudgetUs.SettingChanged += (_, _) => BotHearingPathOpt.FrameBudgetUs = cfgHearingFrameBudgetUs.Value;
         BotLateTickNativeOpt.Initialize(
             cfgBotLateTick.Value,
             cfgSkipCombatWov.Value,
@@ -503,7 +526,9 @@ public sealed class Plugin : BasePlugin
         cfgLimitMotionBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.LimitMotionBudgetEnabled = cfgLimitMotionBudget.Value;
         cfgArmsLateBudget.SettingChanged += (_, _) => BotLateTickNativeOpt.ArmsLateBudgetEnabled = cfgArmsLateBudget.Value;
         VisionAsyncRayBatchOpt.Initialize(cfgVisionAsyncBatch.Value);
-        PhysicsSyncCoalescerOpt.Initialize(cfgPhysSyncCoalesce.Value, cfgElideAiArmsSync.Value, cfgLocalArmsSyncStride.Value);
+        PhysicsSyncCoalescerOpt.Initialize(cfgPhysSyncCoalesce.Value, cfgElideAiArmsSync.Value, cfgLocalArmsSyncStride.Value, cfgMaxShotSyncsPerFrame.Value);
+        cfgPhysSyncCoalesce.SettingChanged += (_, _) => PhysicsSyncCoalescerOpt.Enabled = cfgPhysSyncCoalesce.Value;
+        cfgMaxShotSyncsPerFrame.SettingChanged += (_, _) => PhysicsSyncCoalescerOpt.MaxShotSyncsPerFrame = cfgMaxShotSyncsPerFrame.Value;
         IdleModHookCoalescerOpt.Initialize(cfgIdleModHooks.Value, false, cfgSuppressDebugNoclip.Value, cfgSuppressOrphanedDetours.Value);
         CycleMeterOpt.Initialize(cfgCycleMeter.Value, cfgShadowVerifyRate.Value);
         FpsCounterLowFixOpt.Initialize(

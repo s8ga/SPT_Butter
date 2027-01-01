@@ -50,6 +50,7 @@ internal static unsafe class PhysicsSimOpt
     private static volatile bool _enabled = true;
     private static int _targetHz = 55;
     private static int _freshNearTargetHz = 60;
+    private static int _priorityTargetHz = 65;
     private static bool _sleepSkipEnabled = true;
     private static int _freshGraceMs = 650;
 
@@ -87,6 +88,17 @@ internal static unsafe class PhysicsSimOpt
             int c = Math.Clamp(value, 0, 240);
             _freshNearTargetHz = c;
             if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_fresh_near_hz(c);
+        }
+    }
+
+    public static int PriorityTargetHz
+    {
+        get => _simSlot.IsLocallyInstalled ? NativeSimd.perfopt_phys_sim_get_priority_hz() : _priorityTargetHz;
+        set
+        {
+            int c = Math.Clamp(value, 0, 240);
+            _priorityTargetHz = c;
+            if (_simSlot.IsLocallyInstalled) NativeSimd.perfopt_phys_sim_set_priority_hz(c);
         }
     }
 
@@ -178,11 +190,12 @@ internal static unsafe class PhysicsSimOpt
         }
     }
 
-    public static void Initialize(bool initialEnabled, int targetHz, bool sleepSkipEnabled, int freshGraceMs, int freshNearTargetHz = 60)
+    public static void Initialize(bool initialEnabled, int targetHz, bool sleepSkipEnabled, int freshGraceMs, int freshNearTargetHz = 60, int priorityTargetHz = 65)
     {
         _enabled = initialEnabled;
         _targetHz = Math.Clamp(targetHz, 0, 240);
         _freshNearTargetHz = Math.Clamp(freshNearTargetHz, 0, 240);
+        _priorityTargetHz = Math.Clamp(priorityTargetHz, 0, 240);
         _sleepSkipEnabled = sleepSkipEnabled;
         _freshGraceMs = Math.Clamp(freshGraceMs, 0, 5000);
         Hooks.PrepareDeferred();
@@ -321,6 +334,20 @@ internal static unsafe class PhysicsSimOpt
             }
         }
 
+        // Vehicle callers (BTR wheels / suspension): bounded high-priority 65 Hz <=45m, normal 55 Hz >45m.
+        var vehBegins = new List<nuint>(4);
+        var vehEnds = new List<nuint>(4);
+        TryAddRange(vehBegins, vehEnds, typeof(global::WheelDrive), "OnEnable", Type.EmptyTypes, wlErrs);
+        TryAddRange(vehBegins, vehEnds, typeof(global::VehicleSuspension), "SuspensionOn", Type.EmptyTypes, wlErrs);
+        if (vehBegins.Count > 0)
+        {
+            fixed (nuint* pVB = vehBegins.ToArray())
+            fixed (nuint* pVE = vehEnds.ToArray())
+            {
+                NativeSimd.perfopt_phys_sim_set_vehicle_ranges(pVB, pVE, vehBegins.Count);
+            }
+        }
+
         NativeSimd.perfopt_phys_sim_set_layout(
             rbListStaticSlot,
             cachedPtrOff,
@@ -351,14 +378,15 @@ internal static unsafe class PhysicsSimOpt
         _simSlot.AddLateGuard(suppMethod, "PhysicsExtensions.UpdateController.SupportRigidbody");
         NativeSimd.perfopt_phys_sim_set_target_hz(_targetHz);
         NativeSimd.perfopt_phys_sim_set_fresh_near_hz(_freshNearTargetHz);
+        NativeSimd.perfopt_phys_sim_set_priority_hz(_priorityTargetHz);
         NativeSimd.perfopt_phys_sim_set_sleep_skip(_sleepSkipEnabled ? 1 : 0);
         NativeSimd.perfopt_phys_sim_set_fresh_grace_ms(_freshGraceMs);
         _simSlot.SetGate(_enabled && PerfOptFrameDriver.IsInRaid);
 
-        Hooks.FinalizeInstall(errors, okDetail: $"ok (cosmetic_ranges={begins.Count})");
+        Hooks.FinalizeInstall(errors, okDetail: $"ok (cosmetic_ranges={begins.Count}, vehicle_ranges={vehBegins.Count})");
         nuint simSite = 0, suppSite = 0;
         NativeSimd.perfopt_phys_sim_hook_get_stats(null, null, null, null, null, null, null, null, &simSite, &suppSite);
-        Plugin.Log?.LogInfo($"[PhysicsSimOpt] Installed P0 native hooks (SimTail=0x{simSite:X}, SupportRb=0x{suppSite:X}, Hz={_targetHz}, RagdollHz={_freshNearTargetHz}, SleepSkip={_sleepSkipEnabled}, GraceMs={_freshGraceMs}, CosmeticRanges={begins.Count}, Enabled={_enabled}).");
+        Plugin.Log?.LogInfo($"[PhysicsSimOpt] Installed P0 native hooks (SimTail=0x{simSite:X}, SupportRb=0x{suppSite:X}, Hz={_targetHz}, PriorityHz={_priorityTargetHz}, RagdollHz={_freshNearTargetHz}, SleepSkip={_sleepSkipEnabled}, GraceMs={_freshGraceMs}, CosmeticRanges={begins.Count}, VehicleRanges={vehBegins.Count}, Enabled={_enabled}).");
     }
 
     internal static void SetRaidActive(bool inRaid)
@@ -411,23 +439,26 @@ internal static unsafe class PhysicsSimOpt
             mutators.BindBool("perfopt:PhysicsSimOpt.Enabled", () => Enabled, v => Enabled = v);
             mutators.BindInt("perfopt:PhysicsSimOpt.TargetHz", () => TargetHz, v => TargetHz = v);
             mutators.BindInt("perfopt:PhysicsSimOpt.FreshNearTargetHz", () => FreshNearTargetHz, v => FreshNearTargetHz = v);
+            mutators.BindInt("perfopt:PhysicsSimOpt.PriorityTargetHz", () => PriorityTargetHz, v => PriorityTargetHz = v);
             mutators.BindBool("perfopt:PhysicsSimOpt.SleepSkipEnabled", () => SleepSkipEnabled, v => SleepSkipEnabled = v);
             mutators.BindInt("perfopt:PhysicsSimOpt.FreshGraceMs", () => FreshGraceMs, v => FreshGraceMs = v);
         }
 
         public object CaptureSnapshot()
         {
-            ulong exec = 0, hzSk = 0, slpSk = 0, exF = 0, grF = 0, fnF = 0, supEv = 0, supEx = 0;
+            ulong exec = 0, hzSk = 0, slpSk = 0, exF = 0, grF = 0, fnF = 0, supEv = 0, supEx = 0, vehF = 0, supVeh = 0;
             nuint simSite = 0, suppSite = 0;
             if (_simSlot.IsLocallyInstalled)
             {
                 NativeSimd.perfopt_phys_sim_hook_get_stats(&exec, &hzSk, &slpSk, &exF, &grF, &fnF, &supEv, &supEx, &simSite, &suppSite);
+                NativeSimd.perfopt_phys_sim_get_priority_stats(&vehF, &supVeh);
             }
             return new
             {
                 enabled = PhysicsSimOpt.Enabled,
                 healthy = IsHealthy,
                 target_hz = TargetHz,
+                priority_target_hz = PriorityTargetHz,
                 fresh_near_hz = FreshNearTargetHz,
                 sleep_skip_enabled = SleepSkipEnabled,
                 fresh_grace_ms = FreshGraceMs,
@@ -437,10 +468,12 @@ internal static unsafe class PhysicsSimOpt
                 hz_skipped = hzSk,
                 sleeping_skipped = slpSk,
                 exempt_forced = exF,
+                vehicle_near_forced = vehF,
                 grenade_forced = grF,
                 fresh_near_forced = fnF,
                 support_events = supEv,
                 support_exempt = supEx,
+                support_vehicle = supVeh,
                 skip_pct = NativeHookHelper.ComputePct(hzSk + slpSk, exec + hzSk + slpSk)
             };
         }

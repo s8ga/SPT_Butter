@@ -562,6 +562,9 @@ internal static unsafe partial class NativeSimd
     public static extern void perfopt_phys_sim_set_cosmetic_ranges(nuint* begins, nuint* ends, int count);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sim_set_vehicle_ranges(nuint* begins, nuint* ends, int count);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int perfopt_phys_sim_hook_install(
         nuint simUpdateBase,
         nuint expectedPhysicsSimulate,
@@ -584,6 +587,17 @@ internal static unsafe partial class NativeSimd
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern int perfopt_phys_sim_get_fresh_near_hz();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sim_set_priority_hz(int hz);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int perfopt_phys_sim_get_priority_hz();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sim_get_priority_stats(
+        ulong* outVehicleNearForced,
+        ulong* outSupportVehicleEvents);
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_phys_sim_set_sleep_skip(int enabled);

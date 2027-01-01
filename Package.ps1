@@ -103,6 +103,7 @@ $cSources = @(
     'perfopt_overlap_hook.c',
     'perfopt_ground_ray_hook.c',
     'perfopt_bot_late_hook.c',
+    'perfopt_bot_hearing_hook.c',
     'perfopt_bot_trig_hook.c',
     'perfopt_bot_motion_hook.c',
     'perfopt_bots_ctrl_hook.c',

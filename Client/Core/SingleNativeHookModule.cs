@@ -28,6 +28,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
 {
     private NativeHookSlot _slot;
     private bool _deferPending;
+    private bool _lazyDeferredPending;
     private bool _inDeferredInstall;
     private Action _deferredInstall;
     private volatile bool _userEnabled;
@@ -54,6 +55,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     protected virtual string LogTag => GetType().Name;
     protected abstract NativeHookActivationMode ActivationMode { get; }
     protected virtual bool DisableInHeadless => false;
+    protected virtual bool InstallOnlyWhenEnabled => false;
     protected virtual string CaveName => null;
     protected virtual NativeHookHelper.NativeGetCaveFn GetCaveFn => null;
 
@@ -62,7 +64,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     protected bool UserEnabled => _userEnabled;
     public bool Installed => Slot.IsNativeInstalled;
     public bool Yielded => Slot.IsYielded;
-    public bool IsHealthy => _deferPending || Slot.IsHealthy;
+    public bool IsHealthy => _deferPending || _lazyDeferredPending || Slot.IsHealthy;
     public string HealthDetail => _healthDetail;
     public virtual int ActiveNativeHookCount => Slot.ActiveNativeHookCount;
 
@@ -82,6 +84,18 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         set
         {
             _userEnabled = value;
+            if (value
+                && !_presetBypass
+                && !IsLocallyInstalled
+                && !IsLateYielded
+                && !Yielded
+                && InstallOnlyWhenEnabled
+                && _lazyDeferredPending
+                && _deferredInstall != null)
+            {
+                RunLazyDeferredInstall();
+                return;
+            }
             if (!IsLocallyInstalled || IsLateYielded)
             {
                 return;
@@ -118,6 +132,18 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     {
         if (_presetBypass == bypass) return;
         _presetBypass = bypass;
+        if (!bypass
+            && _userEnabled
+            && !IsLocallyInstalled
+            && !IsLateYielded
+            && !Yielded
+            && InstallOnlyWhenEnabled
+            && _lazyDeferredPending
+            && _deferredInstall != null)
+        {
+            RunLazyDeferredInstall();
+            return;
+        }
         if (!IsLocallyInstalled || IsLateYielded || ActivationMode == NativeHookActivationMode.LoadTimeOnly) return;
 
         bool active = _userEnabled && !_presetBypass
@@ -131,6 +157,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         Slot.Reset();
         _userEnabled = initialEnabled;
         _deferPending = true;
+        _lazyDeferredPending = false;
         _healthDetail = "deferred_post_chainloader";
         _deferredInstall = installAction;
     }
@@ -142,6 +169,15 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
             return;
         }
         _deferPending = false;
+        if (InstallOnlyWhenEnabled && !_userEnabled)
+        {
+            _lazyDeferredPending = true;
+            _healthDetail = "disabled";
+            Plugin.Log?.LogInfo($"[{LogTag}] Disabled by config (0 native hooks installed).");
+            return;
+        }
+
+        _lazyDeferredPending = false;
         Action fn = _deferredInstall;
         _deferredInstall = null;
         _inDeferredInstall = true;
@@ -152,6 +188,31 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
         finally
         {
             _inDeferredInstall = false;
+        }
+    }
+
+    private void RunLazyDeferredInstall()
+    {
+        _lazyDeferredPending = false;
+        Action fn = _deferredInstall;
+        _deferredInstall = null;
+        _inDeferredInstall = true;
+        try
+        {
+            fn?.Invoke();
+        }
+        finally
+        {
+            _inDeferredInstall = false;
+        }
+
+        if (IsLocallyInstalled)
+        {
+            if (PerfOptFrameDriver.IsInRaid && CheckLateHarmonyYield())
+            {
+                return;
+            }
+            RegisterCodeCaves();
         }
     }
 
@@ -202,6 +263,7 @@ internal abstract unsafe class SingleNativeHookModule : IPerfOptModule, IRaidSco
     public void Shutdown()
     {
         _deferPending = false;
+        _lazyDeferredPending = false;
         _deferredInstall = null;
         Slot.Shutdown();
     }

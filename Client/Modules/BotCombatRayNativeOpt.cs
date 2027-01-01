@@ -32,6 +32,7 @@ internal sealed unsafe class BotCombatRayNativeOpt : SingleNativeHookModule
     public override int ActiveNativeHookCount => IsLateYielded ? 0 : ((Installed ? 1 : 0) + (_shootAuxInstalled ? 1 : 0) + (_manualAuxInstalled ? 1 : 0));
     protected override string EnabledMutatorKey => "perfopt:BotCombatRayNative.Enabled";
     protected override NativeHookActivationMode ActivationMode => NativeHookActivationMode.RaidScoped;
+    protected override bool InstallOnlyWhenEnabled => true;
     protected override string CaveName => "CheckFriendlyFireCacheStub";
     protected override NativeHookHelper.NativeGetCaveFn GetCaveFn => NativeSimd.perfopt_ff_hook_get_cave;
 

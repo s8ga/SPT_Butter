@@ -390,6 +390,21 @@ internal static unsafe partial class NativeSimd
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern uint perfopt_get_fixed_update_epoch();
 
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sync_early_init(nuint physSyncFn, nuint timeFrameFn);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern nuint perfopt_phys_sync_early_get_fn_slot();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sync_early_set_state(int raidActive, int enabled, int resetEpochSync);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_phys_sync_early_get_stats(
+        ulong* outPhaseSyncs,
+        ulong* outEarlyCalls,
+        ulong* outEpochSkips);
+
     // -------------------------------------------------------------------------
     // Native BotsControllerOpt (`perfopt_bots_ctrl_hook.c`)
     // -------------------------------------------------------------------------
@@ -804,4 +819,52 @@ internal static unsafe partial class NativeSimd
 
     [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     public static extern void perfopt_armor_log_hook_uninstall();
+
+    // -------------------------------------------------------------------------
+    // Wave 7B-2: Native BotHearingPathOpt (`perfopt_bot_hearing_hook.c`)
+    // -------------------------------------------------------------------------
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern int perfopt_bot_hearing_hook_install(
+        nuint addPointBase,
+        nuint checkPrevBase,
+        nuint klassPlaceForCheck,
+        int* offs13);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_set_enabled(int enabled);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_set_raid_active(int active);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_set_sain_loaded(int loaded);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_set_budget(int maxPathsPerFrame, int frameBudgetUs);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_set_max_y_diff(float maxYDiff);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_clear_caches();
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_get_stats(
+        ulong* outTotalCalls,
+        ulong* outGroupDedupHits,
+        ulong* outPathCacheHits,
+        ulong* outBudgetThrottled,
+        ulong* outPathsCalculated,
+        nuint* outAddSite,
+        nuint* outPrevSite);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_add_get_cave(nuint* outStubAddr, uint* outStubBytes);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_prev_get_cave(nuint* outStubAddr, uint* outStubBytes);
+
+    [DllImport(NativeDllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    public static extern void perfopt_bot_hearing_hook_uninstall();
 }

@@ -26,21 +26,26 @@
  *         (100% full-rate: vehicles, airdrops, tripwires, broken doors, unknown).
  * ============================================================================ */
 
-#define PHYS_SIM_RB_SLOTS           4096u
-#define PHYS_SIM_RB_MASK            (PHYS_SIM_RB_SLOTS - 1u)
-#define PHYS_SIM_RB_PROBE_LEN       16u
-#define PHYS_SIM_MAX_COSMETIC_RANGES 16u
-#define PHYS_SIM_SUPPORT_PRO_LEN    10u
-#define PHYS_SIM_DEFAULT_HZ         55
-#define PHYS_SIM_DEFAULT_RAGDOLL_HZ 60
-#define PHYS_SIM_DEFAULT_GRACE_MS   650
-#define PHYS_SIM_DEFAULT_SLEEP_MS   200
-#define PHYS_SIM_DEFAULT_NEAR_DIST  18.0f
-#define PHYS_SIM_MAX_STEP_DT        0.033333f
-#define PHYS_SIM_MAX_RAGDOLL_DT     0.100000f
-#define PHYS_SIM_BACKPRESSURE_DT_US 22000u
+#define PHYS_SIM_RB_SLOTS               4096u
+#define PHYS_SIM_RB_MASK                (PHYS_SIM_RB_SLOTS - 1u)
+#define PHYS_SIM_RB_PROBE_LEN           16u
+#define PHYS_SIM_MAX_COSMETIC_RANGES    16u
+#define PHYS_SIM_MAX_VEHICLE_RANGES     8u
+#define PHYS_SIM_SUPPORT_PRO_LEN        10u
+#define PHYS_SIM_DEFAULT_HZ             55
+#define PHYS_SIM_DEFAULT_RAGDOLL_HZ     60
+#define PHYS_SIM_DEFAULT_PRIORITY_HZ    65
+#define PHYS_SIM_DEFAULT_GRACE_MS       650
+#define PHYS_SIM_DEFAULT_SLEEP_MS       200
+#define PHYS_SIM_DEFAULT_NEAR_DIST      18.0f
+#define PHYS_SIM_DEFAULT_VEH_NEAR_DIST  45.0f
+#define PHYS_SIM_MAX_STEP_DT            0.033333f
+#define PHYS_SIM_MAX_PRIORITY_DT        0.050000f
+#define PHYS_SIM_MAX_RAGDOLL_DT         0.100000f
+#define PHYS_SIM_BACKPRESSURE_DT_US     22000u
 
-#define RB_FLAG_EXEMPT              1u
+#define RB_FLAG_EXEMPT                  1u
+#define RB_FLAG_VEHICLE                 2u
 
 typedef uint8_t (*RbIsSleepingFn)(uintptr_t rb_ptr, uintptr_t mi_ptr);
 typedef void (*RbGetPosInjectedFn)(uintptr_t rb_native_ptr, float* out_vec3);
@@ -67,17 +72,21 @@ typedef struct PhysSimHookState {
     uint64_t exempt_forced;
     uint64_t grenade_forced;
     uint64_t fresh_near_forced;
+    uint64_t vehicle_near_forced;
     uint64_t support_events;
     uint64_t support_exempt_events;
+    uint64_t support_vehicle_events;
     uint64_t last_sim_us;
     float acc_dt;
     float near_dist_sq;
+    float vehicle_near_dist_sq;
     float cam_x;
     float cam_y;
     float cam_z;
     int32_t has_cam;
     int32_t target_hz;
     int32_t fresh_near_hz;
+    int32_t priority_hz;
     int32_t last_exec_frame;
     int32_t sleep_skip_enabled;
     int32_t fresh_grace_ms;
@@ -102,8 +111,9 @@ typedef struct PhysSimHookState {
     uintptr_t rb_get_pos_fn;
     uintptr_t rb_get_pos_mi;
     int32_t cosmetic_count;
-    int32_t pad1;
+    int32_t vehicle_count;
     CodeRange cosmetic_ranges[PHYS_SIM_MAX_COSMETIC_RANGES];
+    CodeRange vehicle_ranges[PHYS_SIM_MAX_VEHICLE_RANGES];
     uintptr_t sim_site;
     uintptr_t sim_target;
     void* sim_stub_page;
@@ -133,10 +143,12 @@ static const uint8_t kSupportRbPrologue10[PHYS_SIM_SUPPORT_PRO_LEN] = {
 static PhysSimHookState g_phys_sim = {
     .target_hz = PHYS_SIM_DEFAULT_HZ,
     .fresh_near_hz = PHYS_SIM_DEFAULT_RAGDOLL_HZ,
+    .priority_hz = PHYS_SIM_DEFAULT_PRIORITY_HZ,
     .last_exec_frame = -1000,
     .sleep_skip_enabled = 1,
     .fresh_grace_ms = PHYS_SIM_DEFAULT_GRACE_MS,
     .near_dist_sq = PHYS_SIM_DEFAULT_NEAR_DIST * PHYS_SIM_DEFAULT_NEAR_DIST,
+    .vehicle_near_dist_sq = PHYS_SIM_DEFAULT_VEH_NEAR_DIST * PHYS_SIM_DEFAULT_VEH_NEAR_DIST,
     .rb_data_stride = 16,
     .rb_data_rb_off = 0,
     .cached_ptr_off = (int32_t)PERFOPT_UNITY_CACHED_PTR_OFFSET
@@ -195,18 +207,38 @@ static int is_cosmetic_caller(uintptr_t ret_addr) {
     return 0;
 }
 
+static int is_vehicle_caller(uintptr_t ret_addr) {
+    if (ret_addr == 0u || g_phys_sim.vehicle_count <= 0) {
+        return 0;
+    }
+    for (int32_t i = 0; i < g_phys_sim.vehicle_count; ++i) {
+        if (ret_addr >= g_phys_sim.vehicle_ranges[i].begin
+            && ret_addr < g_phys_sim.vehicle_ranges[i].end)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void support_rb_track_notify(uintptr_t rb_ptr, uintptr_t caller_ret_addr, uint32_t quality_bits) {
     if (rb_ptr == 0u) return;
     const uint64_t now_us = phys_sim_now_us();
     float quality_f = 0.0f;
     memcpy(&quality_f, &quality_bits, sizeof(float));
     const int is_low_quality = ((quality_bits & 0x7FFFFFFFu) == 0u) || (isfinite(quality_f) && quality_f <= 0.0f);
-    const uint32_t cosmetic = (uint32_t)(is_cosmetic_caller(caller_ret_addr) || is_low_quality);
-    const uint32_t flags = cosmetic ? 0u : RB_FLAG_EXEMPT;
+    uint32_t flags = 0u;
+    if (is_vehicle_caller(caller_ret_addr)) {
+        flags = is_low_quality ? 0u : RB_FLAG_VEHICLE;
+    } else if (!is_cosmetic_caller(caller_ret_addr) && !is_low_quality) {
+        flags = RB_FLAG_EXEMPT;
+    }
     rb_slot_upsert(rb_ptr, now_us, flags);
     ++g_phys_sim.support_events;
     if (flags & RB_FLAG_EXEMPT) {
         ++g_phys_sim.support_exempt_events;
+    } else if (flags & RB_FLAG_VEHICLE) {
+        ++g_phys_sim.support_vehicle_events;
     }
 }
 
@@ -259,7 +291,7 @@ static int has_active_grenades(void) {
     return 0;
 }
 
-static int is_rb_near_camera(uintptr_t rb_ptr) {
+static int is_rb_within_dist_sq(uintptr_t rb_ptr, float max_dist_sq) {
     if (!g_phys_sim.has_cam || g_phys_sim.rb_get_pos_fn == 0u || g_phys_sim.rb_get_pos_mi == 0u) {
         return 1; /* Fail safe: keep full rate when position lookup unavailable. */
     }
@@ -271,7 +303,11 @@ static int is_rb_near_camera(uintptr_t rb_ptr) {
     const float dy = pos[1] - g_phys_sim.cam_y;
     const float dz = pos[2] - g_phys_sim.cam_z;
     const float d2 = dx * dx + dy * dy + dz * dz;
-    return (d2 <= g_phys_sim.near_dist_sq) ? 1 : 0;
+    return (d2 <= max_dist_sq) ? 1 : 0;
+}
+
+static int is_rb_near_camera(uintptr_t rb_ptr) {
+    return is_rb_within_dist_sq(rb_ptr, g_phys_sim.near_dist_sq);
 }
 
 static int is_rb_sleeping_safe(uintptr_t rb_ptr) {
@@ -290,11 +326,13 @@ static int is_rb_sleeping_safe(uintptr_t rb_ptr) {
 static void inspect_tracked_bodies(
     uint64_t now_us,
     int* out_any_exempt,
+    int* out_any_vehicle_near,
     int* out_any_fresh_near,
     int* out_all_sleeping,
     int* out_live_count)
 {
     int any_exempt = 0;
+    int any_vehicle_near = 0;
     int any_fresh_near = 0;
     int all_sleeping = 1;
     int live_count = 0;
@@ -304,6 +342,7 @@ static void inspect_tracked_bodies(
         || g_phys_sim.array_first_off <= 0 || g_phys_sim.rb_data_stride <= 0)
     {
         *out_any_exempt = 1;
+        *out_any_vehicle_near = 0;
         *out_any_fresh_near = 0;
         *out_all_sleeping = 0;
         *out_live_count = 0;
@@ -313,6 +352,7 @@ static void inspect_tracked_bodies(
     const uintptr_t list_ptr = *(const uintptr_t*)slot_ptr;
     if (list_ptr == 0u) {
         *out_any_exempt = 0;
+        *out_any_vehicle_near = 0;
         *out_any_fresh_near = 0;
         *out_all_sleeping = 0;
         *out_live_count = 0;
@@ -323,6 +363,7 @@ static void inspect_tracked_bodies(
     const uintptr_t items = *(const uintptr_t*)(list_ptr + (uintptr_t)g_phys_sim.list_items_off);
     if (size <= 0 || size > 256 || items == 0u) {
         *out_any_exempt = (size > 256) ? 1 : 0;
+        *out_any_vehicle_near = 0;
         *out_any_fresh_near = 0;
         *out_all_sleeping = 0;
         *out_live_count = 0;
@@ -364,13 +405,22 @@ static void inspect_tracked_bodies(
             continue;
         }
 
+        if ((tr->flags & RB_FLAG_VEHICLE) != 0u) {
+            if (!is_rb_sleeping_safe(rb_ptr)) {
+                all_sleeping = 0;
+                if (!any_vehicle_near && is_rb_within_dist_sq(rb_ptr, g_phys_sim.vehicle_near_dist_sq)) {
+                    any_vehicle_near = 1;
+                }
+            }
+            continue;
+        }
+
         const uint64_t age_us = (now_us >= tr->spawn_us) ? (now_us - tr->spawn_us) : 0ULL;
         if (grace_us > 0ULL && age_us < grace_us) {
             if (!check_sleep || !is_rb_sleeping_safe(rb_ptr)) {
                 all_sleeping = 0;
-                if (is_rb_near_camera(rb_ptr)) {
+                if (!any_fresh_near && is_rb_near_camera(rb_ptr)) {
                     any_fresh_near = 1;
-                    break;
                 }
             }
             continue;
@@ -386,9 +436,65 @@ static void inspect_tracked_bodies(
     }
 
     *out_any_exempt = any_exempt;
+    *out_any_vehicle_near = any_vehicle_near;
     *out_any_fresh_near = any_fresh_near;
     *out_all_sleeping = (live_count > 0 && all_sleeping) ? 1 : 0;
     *out_live_count = live_count;
+}
+
+static float phys_sim_run_hz_capped(
+    float step_dt,
+    uint64_t now_us,
+    int32_t cur_frame,
+    uint32_t frame_dt_us,
+    int32_t cap_hz,
+    int allow_backpressure,
+    float max_step_dt,
+    uint64_t* forced_counter)
+{
+    if (cap_hz <= 0) {
+        g_phys_sim.acc_dt = 0.0f;
+        g_phys_sim.last_sim_us = now_us;
+        g_phys_sim.last_exec_frame = cur_frame;
+        if (forced_counter != NULL) ++(*forced_counter);
+        ++g_phys_sim.executed;
+        if (max_step_dt > 0.0f && step_dt > max_step_dt) {
+            return max_step_dt;
+        }
+        return step_dt;
+    }
+
+    const float clamp_dt = (max_step_dt > 0.0f) ? max_step_dt : PHYS_SIM_MAX_RAGDOLL_DT;
+    const uint64_t period_us = 1000000ULL / (uint64_t)(uint32_t)cap_hz;
+    g_phys_sim.acc_dt += step_dt;
+    if ((allow_backpressure
+            && frame_dt_us >= PHYS_SIM_BACKPRESSURE_DT_US
+            && cur_frame > 0
+            && g_phys_sim.last_exec_frame == (cur_frame - 1))
+        || (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
+            && (now_us - g_phys_sim.last_sim_us) < period_us))
+    {
+        if (g_phys_sim.acc_dt > (clamp_dt * 2.0f)) {
+            g_phys_sim.acc_dt = clamp_dt * 2.0f;
+        }
+        ++g_phys_sim.hz_skipped;
+        return 0.0f;
+    }
+
+    float sim_dt = g_phys_sim.acc_dt;
+    if (sim_dt > clamp_dt) {
+        const float rem = sim_dt - clamp_dt;
+        g_phys_sim.acc_dt = (rem > clamp_dt) ? clamp_dt : rem;
+        sim_dt = clamp_dt;
+    } else {
+        g_phys_sim.acc_dt = 0.0f;
+    }
+
+    g_phys_sim.last_sim_us = now_us;
+    g_phys_sim.last_exec_frame = cur_frame;
+    if (forced_counter != NULL) ++(*forced_counter);
+    ++g_phys_sim.executed;
+    return sim_dt;
 }
 
 static float phys_sim_dispatch(float step_dt) {
@@ -400,6 +506,7 @@ static float phys_sim_dispatch(float step_dt) {
     const int32_t cur_frame = (int32_t)perfopt_bot_late_get_frame();
     const uint32_t frame_dt_us = perfopt_effective_dt_us();
     const int32_t hz = __atomic_load_n(&g_phys_sim.target_hz, __ATOMIC_RELAXED);
+    const int32_t p_hz = __atomic_load_n(&g_phys_sim.priority_hz, __ATOMIC_RELAXED);
     const int check_sleep = __atomic_load_n(&g_phys_sim.sleep_skip_enabled, __ATOMIC_RELAXED);
 
     if (hz <= 0 && !check_sleep) {
@@ -411,123 +518,76 @@ static float phys_sim_dispatch(float step_dt) {
     }
 
     if (has_active_grenades()) {
-        g_phys_sim.acc_dt = 0.0f;
-        g_phys_sim.last_sim_us = now_us;
-        g_phys_sim.last_exec_frame = cur_frame;
-        ++g_phys_sim.grenade_forced;
-        ++g_phys_sim.executed;
-        return step_dt;
+        return phys_sim_run_hz_capped(
+            step_dt,
+            now_us,
+            cur_frame,
+            frame_dt_us,
+            p_hz,
+            0,
+            (p_hz > 0) ? PHYS_SIM_MAX_PRIORITY_DT : 0.0f,
+            &g_phys_sim.grenade_forced);
     }
 
     int any_exempt = 0;
+    int any_vehicle_near = 0;
     int any_fresh_near = 0;
     int all_sleeping = 0;
     int live_count = 0;
-    inspect_tracked_bodies(now_us, &any_exempt, &any_fresh_near, &all_sleeping, &live_count);
+    inspect_tracked_bodies(now_us, &any_exempt, &any_vehicle_near, &any_fresh_near, &all_sleeping, &live_count);
 
     if (any_exempt) {
-        g_phys_sim.acc_dt = 0.0f;
-        g_phys_sim.last_sim_us = now_us;
-        g_phys_sim.last_exec_frame = cur_frame;
-        ++g_phys_sim.exempt_forced;
-        ++g_phys_sim.executed;
-        return step_dt;
+        return phys_sim_run_hz_capped(
+            step_dt,
+            now_us,
+            cur_frame,
+            frame_dt_us,
+            p_hz,
+            0,
+            (p_hz > 0) ? PHYS_SIM_MAX_PRIORITY_DT : 0.0f,
+            &g_phys_sim.exempt_forced);
+    }
+
+    if (any_vehicle_near) {
+        return phys_sim_run_hz_capped(
+            step_dt,
+            now_us,
+            cur_frame,
+            frame_dt_us,
+            p_hz,
+            0,
+            (p_hz > 0) ? PHYS_SIM_MAX_PRIORITY_DT : 0.0f,
+            &g_phys_sim.vehicle_near_forced);
     }
 
     if (any_fresh_near) {
         const int32_t fn_hz = __atomic_load_n(&g_phys_sim.fresh_near_hz, __ATOMIC_RELAXED);
-        if (fn_hz <= 0) {
-            g_phys_sim.acc_dt = 0.0f;
-            g_phys_sim.last_sim_us = now_us;
-            g_phys_sim.last_exec_frame = cur_frame;
-            ++g_phys_sim.fresh_near_forced;
-            ++g_phys_sim.executed;
-            return (step_dt > PHYS_SIM_MAX_RAGDOLL_DT) ? PHYS_SIM_MAX_RAGDOLL_DT : step_dt;
-        }
-
-        g_phys_sim.acc_dt += step_dt;
-        if (frame_dt_us >= PHYS_SIM_BACKPRESSURE_DT_US
-            && cur_frame > 0
-            && g_phys_sim.last_exec_frame == (cur_frame - 1))
-        {
-            if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
-                g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
-            }
-            ++g_phys_sim.hz_skipped;
-            return 0.0f;
-        }
-
-        const uint64_t fn_period_us = 1000000ULL / (uint64_t)(uint32_t)fn_hz;
-        if (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
-            && (now_us - g_phys_sim.last_sim_us) < fn_period_us)
-        {
-            if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
-                g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
-            }
-            ++g_phys_sim.hz_skipped;
-            return 0.0f;
-        }
-
-        float sim_dt = g_phys_sim.acc_dt;
-        if (sim_dt > PHYS_SIM_MAX_RAGDOLL_DT) {
-            const float rem = sim_dt - PHYS_SIM_MAX_RAGDOLL_DT;
-            g_phys_sim.acc_dt = (rem > PHYS_SIM_MAX_RAGDOLL_DT) ? PHYS_SIM_MAX_RAGDOLL_DT : rem;
-            sim_dt = PHYS_SIM_MAX_RAGDOLL_DT;
-        } else {
-            g_phys_sim.acc_dt = 0.0f;
-        }
-
-        g_phys_sim.last_sim_us = now_us;
-        g_phys_sim.last_exec_frame = cur_frame;
-        ++g_phys_sim.fresh_near_forced;
-        ++g_phys_sim.executed;
-        return sim_dt;
+        return phys_sim_run_hz_capped(
+            step_dt,
+            now_us,
+            cur_frame,
+            frame_dt_us,
+            fn_hz,
+            1,
+            PHYS_SIM_MAX_RAGDOLL_DT,
+            &g_phys_sim.fresh_near_forced);
     }
 
     if (check_sleep && all_sleeping && live_count > 0) {
         g_phys_sim.acc_dt = 0.0f;
-        g_phys_sim.last_sim_us = now_us;
         ++g_phys_sim.sleeping_skipped;
         return 0.0f;
     }
 
-    if (hz <= 0) {
-        g_phys_sim.acc_dt = 0.0f;
-        g_phys_sim.last_sim_us = now_us;
-        g_phys_sim.last_exec_frame = cur_frame;
-        ++g_phys_sim.executed;
-        return step_dt;
-    }
-
-    const uint64_t period_us = 1000000ULL / (uint64_t)(uint32_t)hz;
-    g_phys_sim.acc_dt += step_dt;
-    if ((frame_dt_us >= PHYS_SIM_BACKPRESSURE_DT_US
-            && cur_frame > 0
-            && g_phys_sim.last_exec_frame == (cur_frame - 1))
-        || (g_phys_sim.last_sim_us != 0ULL && now_us >= g_phys_sim.last_sim_us
-            && (now_us - g_phys_sim.last_sim_us) < period_us))
-    {
-        if (g_phys_sim.acc_dt > (PHYS_SIM_MAX_RAGDOLL_DT * 2.0f)) {
-            g_phys_sim.acc_dt = PHYS_SIM_MAX_RAGDOLL_DT * 2.0f;
-        }
-        ++g_phys_sim.hz_skipped;
-        return 0.0f;
-    }
-
-    float sim_dt = g_phys_sim.acc_dt;
-    const float max_dt = PHYS_SIM_MAX_RAGDOLL_DT;
-    if (sim_dt > max_dt) {
-        const float rem = sim_dt - max_dt;
-        g_phys_sim.acc_dt = (rem > max_dt) ? max_dt : rem;
-        sim_dt = max_dt;
-    } else {
-        g_phys_sim.acc_dt = 0.0f;
-    }
-
-    g_phys_sim.last_sim_us = now_us;
-    g_phys_sim.last_exec_frame = cur_frame;
-    ++g_phys_sim.executed;
-    return sim_dt;
+    return phys_sim_run_hz_capped(
+        step_dt,
+        now_us,
+        cur_frame,
+        frame_dt_us,
+        hz,
+        1,
+        PHYS_SIM_MAX_RAGDOLL_DT,
+        NULL);
 }
 
 PERFOPT_API void perfopt_phys_sim_reset_state(void) {
@@ -597,6 +657,22 @@ PERFOPT_API void perfopt_phys_sim_set_cosmetic_ranges(const uintptr_t* begins, c
         }
     }
     g_phys_sim.cosmetic_count = out;
+}
+
+PERFOPT_API void perfopt_phys_sim_set_vehicle_ranges(const uintptr_t* begins, const uintptr_t* ends, int32_t count) {
+    if (count < 0) count = 0;
+    if (count > (int32_t)PHYS_SIM_MAX_VEHICLE_RANGES) count = (int32_t)PHYS_SIM_MAX_VEHICLE_RANGES;
+    int32_t out = 0;
+    if (begins != NULL && ends != NULL) {
+        for (int32_t i = 0; i < count; ++i) {
+            if (begins[i] != 0u && ends[i] > begins[i]) {
+                g_phys_sim.vehicle_ranges[out].begin = begins[i];
+                g_phys_sim.vehicle_ranges[out].end = ends[i];
+                ++out;
+            }
+        }
+    }
+    g_phys_sim.vehicle_count = out;
 }
 
 PERFOPT_API void perfopt_phys_sim_hook_uninstall(void);
@@ -742,8 +818,10 @@ PERFOPT_API int32_t perfopt_phys_sim_hook_install(
     g_phys_sim.exempt_forced = 0;
     g_phys_sim.grenade_forced = 0;
     g_phys_sim.fresh_near_forced = 0;
+    g_phys_sim.vehicle_near_forced = 0;
     g_phys_sim.support_events = 0;
     g_phys_sim.support_exempt_events = 0;
+    g_phys_sim.support_vehicle_events = 0;
     g_phys_sim.sim_site = sim_jmp_site;
     g_phys_sim.sim_target = expected_physics_simulate;
     g_phys_sim.sim_stub_page = sim_page;
@@ -797,6 +875,24 @@ PERFOPT_API void perfopt_phys_sim_set_fresh_near_hz(int32_t hz) {
 
 PERFOPT_API int32_t perfopt_phys_sim_get_fresh_near_hz(void) {
     return __atomic_load_n(&g_phys_sim.fresh_near_hz, __ATOMIC_ACQUIRE);
+}
+
+PERFOPT_API void perfopt_phys_sim_set_priority_hz(int32_t hz) {
+    if (hz < 0) hz = 0;
+    if (hz > 240) hz = 240;
+    __atomic_store_n(&g_phys_sim.priority_hz, hz, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API int32_t perfopt_phys_sim_get_priority_hz(void) {
+    return __atomic_load_n(&g_phys_sim.priority_hz, __ATOMIC_ACQUIRE);
+}
+
+PERFOPT_API void perfopt_phys_sim_get_priority_stats(
+    uint64_t* out_vehicle_near_forced,
+    uint64_t* out_support_vehicle_events)
+{
+    if (out_vehicle_near_forced) *out_vehicle_near_forced = g_phys_sim.vehicle_near_forced;
+    if (out_support_vehicle_events) *out_support_vehicle_events = g_phys_sim.support_vehicle_events;
 }
 
 PERFOPT_API void perfopt_phys_sim_set_sleep_skip(int32_t enabled) {

@@ -62,6 +62,9 @@ internal static unsafe class PhysicsSyncCoalescerOpt
     // Keep managed and native IL2CPP delegates rooted for process lifetime.
     private static Action _earlyUpdateManaged;
     private static PlayerLoopSystem.UpdateFunction _earlyUpdateFn;
+    private static bool _useNativeEarlyUpdate;
+    private static nuint _earlyUpdateFnSlot;
+    private static int _maxShotSyncsPerFrame = 1;
 
     private static ShootShotPatch _shootShotPatch;
     private static ShootParamsPatch _shootParamsPatch;
@@ -107,16 +110,25 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         }
     }
 
+    public static int MaxShotSyncsPerFrame
+    {
+        get => _maxShotSyncsPerFrame;
+        set => _maxShotSyncsPerFrame = Math.Clamp(value, 1, 4);
+    }
+
     public static bool IsHealthy => Hooks.IsHealthy;
     public static string HealthDetail => Hooks.HealthDetail;
 
-    public static void Initialize(bool initialEnabled, bool initialElideAiArms, int initialLocalArmsSyncStride = 0)
+    public static void Initialize(bool initialEnabled, bool initialElideAiArms, int initialLocalArmsSyncStride = 0, int maxShotSyncsPerFrame = 1)
     {
         _userEnabled = initialEnabled;
         _elideAiArmsEnabled = initialElideAiArms;
         _localArmsSyncStride = Math.Clamp(initialLocalArmsSyncStride, 0, 8);
+        _maxShotSyncsPerFrame = Math.Clamp(maxShotSyncsPerFrame, 1, 4);
         _shuttingDown = false;
         _t0Errors.Clear();
+
+        InitNativeEarlyUpdate(_t0Errors);
 
         // Inject single 50 Hz EarlyUpdate post-FixedUpdate boundary + idempotent PlayerLoop.SetPlayerLoop guard.
         TryInjectPlayerLoop(_t0Errors);
@@ -180,6 +192,37 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         ApplyRuntimeState();
     }
 
+    private static void InitNativeEarlyUpdate(List<string> errors)
+    {
+        _useNativeEarlyUpdate = false;
+        _earlyUpdateFnSlot = 0;
+        if (Il2CppLookup.TryGetDirectMethod(typeof(Physics), nameof(Physics.SyncTransforms), Type.EmptyTypes, out _, out IntPtr fnSync, errors)
+            && fnSync != IntPtr.Zero)
+        {
+            IntPtr fnFrameCount = IntPtr.Zero;
+            Il2CppLookup.TryGetDirectMethod(typeof(Time), "get_frameCount", Type.EmptyTypes, out _, out fnFrameCount, null);
+            nuint slot = NativeSimd.perfopt_phys_sync_early_get_fn_slot();
+            if (slot != 0)
+            {
+                NativeSimd.perfopt_phys_sync_early_init((nuint)fnSync, (nuint)fnFrameCount);
+                _earlyUpdateFnSlot = slot;
+                _useNativeEarlyUpdate = true;
+            }
+        }
+    }
+
+    private static long GetPhaseSyncCount()
+    {
+        long count = _phaseSyncCount;
+        if (_useNativeEarlyUpdate)
+        {
+            ulong nSyncs = 0;
+            NativeSimd.perfopt_phys_sync_early_get_stats(&nSyncs, null, null);
+            count += (long)nSyncs;
+        }
+        return count;
+    }
+
     public static void SetRaidActive(bool active)
     {
         bool entering = active && !_raidActive;
@@ -188,9 +231,13 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         {
             _syncedOnceThisRaid = false;
             _raidUpdateFrames = 0;
-            _raidPhaseSyncsAtEnter = _phaseSyncCount;
+            _raidPhaseSyncsAtEnter = GetPhaseSyncCount();
             _watchdogTripped = false;
             EnsureCurrentPlayerLoopInjected();
+        }
+        if (_useNativeEarlyUpdate)
+        {
+            NativeSimd.perfopt_phys_sync_early_set_state(active ? 1 : 0, _userEnabled ? 1 : 0, entering ? 1 : 0);
         }
         if (_armsSyncSlot.IsLocallyInstalled)
         {
@@ -204,7 +251,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
         if (!_raidActive || !_userEnabled) return;
 
         _raidUpdateFrames++;
-        if (_autoSyncDisabled && !_watchdogTripped && _raidUpdateFrames >= 3 && _phaseSyncCount == _raidPhaseSyncsAtEnter)
+        if (_autoSyncDisabled && !_watchdogTripped && _raidUpdateFrames >= 3 && GetPhaseSyncCount() == _raidPhaseSyncsAtEnter)
         {
             _watchdogTripped = true;
             try
@@ -233,6 +280,10 @@ internal static unsafe class PhysicsSyncCoalescerOpt
     public static void OnRaidExit()
     {
         SetRaidActive(false);
+        if (_useNativeEarlyUpdate)
+        {
+            NativeSimd.perfopt_phys_sync_early_set_state(0, _userEnabled ? 1 : 0, 1);
+        }
         _lastShotSyncFrame = -1;
         _shotSyncsThisFrame = 0;
         _syncedOnceThisRaid = false;
@@ -293,6 +344,11 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             _autoSyncDisabled = false;
         }
 
+        if (_useNativeEarlyUpdate)
+        {
+            NativeSimd.perfopt_phys_sync_early_set_state(_raidActive ? 1 : 0, _userEnabled ? 1 : 0, 0);
+        }
+
         if (_armsSyncSlot.IsLocallyInstalled)
         {
             bool canElideUnclipped = _raidActive
@@ -340,7 +396,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             _shotSyncCount++;
             return;
         }
-        if (_shotSyncsThisFrame < 4)
+        if (_shotSyncsThisFrame < _maxShotSyncsPerFrame)
         {
             _shotSyncsThisFrame++;
             Physics.SyncTransforms();
@@ -425,11 +481,17 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             {
                 int oldLen = targetSubs != null ? targetSubs.Length : 0;
                 var newSubs = new Il2CppReferenceArray<PlayerLoopSystem>(oldLen + 1);
-                newSubs[0] = new PlayerLoopSystem
-                {
-                    type = tagType,
-                    updateDelegate = _earlyUpdateFn
-                };
+                newSubs[0] = _useNativeEarlyUpdate
+                    ? new PlayerLoopSystem
+                    {
+                        type = tagType,
+                        updateFunction = (IntPtr)_earlyUpdateFnSlot
+                    }
+                    : new PlayerLoopSystem
+                    {
+                        type = tagType,
+                        updateDelegate = _earlyUpdateFn
+                    };
                 for (int j = 0; j < oldLen; j++)
                 {
                     newSubs[j + 1] = targetSubs[j];
@@ -635,6 +697,7 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             mutators.BindBool("perfopt:PhysSyncCoalesce.Enabled", () => Enabled, v => Enabled = v);
             mutators.BindBool("perfopt:PhysSyncCoalesce.ElideAiArmsSync", () => ElideAiArmsSync, v => ElideAiArmsSync = v);
             mutators.BindInt("perfopt:PhysSyncCoalesce.LocalArmsSyncStride", () => LocalArmsSyncStride, v => LocalArmsSyncStride = v);
+            mutators.BindInt("perfopt:PhysSyncCoalesce.MaxShotSyncsPerFrame", () => MaxShotSyncsPerFrame, v => MaxShotSyncsPerFrame = v);
         }
 
         public object CaptureSnapshot()
@@ -645,6 +708,11 @@ internal static unsafe class PhysicsSyncCoalescerOpt
             if (armsInstalled)
             {
                 NativeSimd.perfopt_arms_sync_elide_get_stats(&elided, &execd, &total, &s0, &s1);
+            }
+            ulong earlyCalls = 0, earlyEpochSkips = 0;
+            if (_useNativeEarlyUpdate)
+            {
+                NativeSimd.perfopt_phys_sync_early_get_stats(null, &earlyCalls, &earlyEpochSkips);
             }
             bool canElideUnclipped = _raidActive
                 && _userEnabled
@@ -659,13 +727,17 @@ internal static unsafe class PhysicsSyncCoalescerOpt
                 elide_ai_arms_sync = ElideAiArmsSync,
                 elide_unclipped_local = canElideUnclipped,
                 local_arms_sync_stride = LocalArmsSyncStride,
+                max_shot_syncs_per_frame = MaxShotSyncsPerFrame,
                 local_sync_mode = LocalArmsSyncStride == 0 ? "AutoEpoch" : "ManualStride",
                 fixed_epoch = NativeSimd.perfopt_get_fixed_update_epoch(),
                 loop_injected = _loopInjected,
+                native_early_update = _useNativeEarlyUpdate,
+                early_calls = earlyCalls,
+                early_epoch_skips = earlyEpochSkips,
                 reinject_count = _reinjectCount,
                 auto_sync_disabled = _autoSyncDisabled,
                 watchdog_tripped = _watchdogTripped,
-                phase_syncs = _phaseSyncCount,
+                phase_syncs = GetPhaseSyncCount(),
                 shot_syncs = _shotSyncCount,
                 arms_sync_installed = armsInstalled,
                 arms_sync_elided = elided,

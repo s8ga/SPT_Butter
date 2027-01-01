@@ -43,10 +43,16 @@ extern void perfopt_phys_sim_set_layout(
     uintptr_t rb_get_pos_fn,
     uintptr_t rb_get_pos_mi);
 extern void perfopt_phys_sim_set_cosmetic_ranges(const uintptr_t* begins, const uintptr_t* ends, int32_t count);
+extern void perfopt_phys_sim_set_vehicle_ranges(const uintptr_t* begins, const uintptr_t* ends, int32_t count);
 extern void perfopt_phys_sim_set_camera(float x, float y, float z, int32_t has_cam);
 extern void perfopt_phys_sim_set_target_hz(int32_t hz);
 extern void perfopt_phys_sim_set_fresh_near_hz(int32_t hz);
 extern int32_t perfopt_phys_sim_get_fresh_near_hz(void);
+extern void perfopt_phys_sim_set_priority_hz(int32_t hz);
+extern int32_t perfopt_phys_sim_get_priority_hz(void);
+extern void perfopt_phys_sim_get_priority_stats(
+    uint64_t* out_vehicle_near_forced,
+    uint64_t* out_support_vehicle_events);
 extern void perfopt_phys_sim_set_sleep_skip(int32_t enabled);
 extern void perfopt_phys_sim_set_fresh_grace_ms(int32_t ms);
 extern void perfopt_phys_sim_hook_get_stats(
@@ -54,6 +60,35 @@ extern void perfopt_phys_sim_hook_get_stats(
     uint64_t* out_exempt_forced, uint64_t* out_grenade_forced, uint64_t* out_fresh_near_forced,
     uint64_t* out_support_events, uint64_t* out_support_exempt,
     uintptr_t* out_sim_site, uintptr_t* out_supp_site);
+
+extern void perfopt_notify_fixed_update_step(void);
+extern void perfopt_phys_sync_early_init(uintptr_t phys_sync_fn, uintptr_t time_frame_fn);
+extern uintptr_t perfopt_phys_sync_early_get_fn_slot(void);
+extern void perfopt_phys_sync_early_set_state(int32_t raid_active, int32_t enabled, int32_t reset_epoch_sync);
+extern void perfopt_phys_sync_early_get_stats(
+    uint64_t* out_phase_syncs,
+    uint64_t* out_early_calls,
+    uint64_t* out_epoch_skips);
+
+extern int32_t perfopt_bot_hearing_hook_install(
+    uintptr_t add_point_base,
+    uintptr_t check_prev_base,
+    uintptr_t klass_place_for_check,
+    const int32_t* offs13);
+extern void perfopt_bot_hearing_set_enabled(int32_t enabled);
+extern void perfopt_bot_hearing_set_raid_active(int32_t active);
+extern void perfopt_bot_hearing_set_sain_loaded(int32_t loaded);
+extern void perfopt_bot_hearing_set_budget(int32_t max_paths_per_frame, int32_t frame_budget_us);
+extern void perfopt_bot_hearing_set_max_y_diff(float max_y_diff);
+extern void perfopt_bot_hearing_get_stats(
+    uint64_t* out_total_calls,
+    uint64_t* out_group_dedup_hits,
+    uint64_t* out_path_cache_hits,
+    uint64_t* out_budget_throttled,
+    uint64_t* out_paths_calculated,
+    uintptr_t* out_add_site,
+    uintptr_t* out_prev_site);
+extern void perfopt_bot_hearing_hook_uninstall(void);
 
 extern int32_t perfopt_hostility_hook_install(
     uintptr_t hostility_base,
@@ -127,6 +162,15 @@ static void mock_rb_get_pos(float* out3, uintptr_t rb_ptr, uintptr_t mi) {
     out3[0] = g_mock_rb_pos[0];
     out3[1] = g_mock_rb_pos[1];
     out3[2] = g_mock_rb_pos[2];
+}
+
+static uint32_t g_mock_phys_sync_calls = 0u;
+static int32_t g_mock_time_frame = 100;
+static void mock_phys_sync_fn(void) {
+    ++g_mock_phys_sync_calls;
+}
+static int32_t mock_time_frame_fn(void) {
+    return g_mock_time_frame;
 }
 
 int perfopt_run_part6_wave6(void) {
@@ -208,6 +252,7 @@ int perfopt_run_part6_wave6(void) {
         perfopt_driver_reset_clock();
         perfopt_phys_sim_reset_state();
         perfopt_phys_sim_set_target_hz(50); /* 20000 us period */
+        perfopt_phys_sim_set_priority_hz(0); /* Legacy uncapped baseline checks below */
         perfopt_phys_sim_set_sleep_skip(1);
         perfopt_phys_sim_set_fresh_grace_ms(500);
         perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
@@ -456,6 +501,104 @@ int perfopt_run_part6_wave6(void) {
             perfopt_phys_sim_set_fresh_near_hz(60);
         }
 
+        /* Wave 7A-1: PriorityTargetHz (65 Hz) & RB_FLAG_VEHICLE near (<=45m) vs far (>45m) */
+        {
+            perfopt_driver_reset_clock();
+            perfopt_phys_sim_reset_state();
+            perfopt_phys_sim_set_target_hz(40);      /* 25000 us period for far/cosmetic */
+            perfopt_phys_sim_set_priority_hz(65);    /* 15384 us period for grenades/exempt/near vehicles */
+            perfopt_phys_sim_set_sleep_skip(1);
+            perfopt_phys_sim_set_camera(0.0f, 0.0f, 0.0f, 1);
+            perfopt_phys_sim_test_set_grenades(0);
+
+            uintptr_t veh_b = 0x700000ULL, veh_e = 0x701000ULL;
+            perfopt_phys_sim_set_vehicle_ranges(&veh_b, &veh_e, 1);
+            perfopt_phys_sim_test_support_notify((uintptr_t)&rb1, 0x700100ULL); /* RB_FLAG_VEHICLE */
+
+            /* Near vehicle (25m <= 45m): 65 Hz (~15.38ms) -> runs f1, skips f2..f4 (5ms, 10ms, 15ms), runs f5 (20ms). */
+            g_mock_rb_sleeping = 0;
+            g_mock_rb_pos[0] = 25.0f;
+            perfopt_driver_begin_frame_ex(1, 5000u);
+            float vn1 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(2, 5000u);
+            float vn2 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(3, 5000u);
+            float vn3 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(4, 5000u);
+            float vn4 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(5, 5000u);
+            float vn5 = perfopt_phys_sim_test_step(0.005f);
+            if (vn1 <= 0.0f || vn2 != 0.0f || vn3 != 0.0f || vn4 != 0.0f || fabsf(vn5 - 0.020f) > 0.001f) {
+                printf("W6_PHYS_SIM_FAIL: near vehicle 65Hz (%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                       vn1, vn2, vn3, vn4, vn5);
+                p0_fails++;
+            }
+
+            /* Far vehicle (80m > 45m): falls back to TargetHz=40 (25ms) -> skips 5..20ms, runs at 25ms (0.025f)! */
+            g_mock_rb_pos[0] = 80.0f;
+            perfopt_driver_begin_frame_ex(6, 5000u);
+            float vf1 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(7, 5000u);
+            float vf2 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(8, 5000u);
+            float vf3 = perfopt_phys_sim_test_step(0.005f);
+            perfopt_driver_begin_frame_ex(9, 5000u);
+            float vf4 = perfopt_phys_sim_test_step(0.005f); /* 20ms < 25ms -> skip */
+            perfopt_driver_begin_frame_ex(10, 5000u);
+            float vf5 = perfopt_phys_sim_test_step(0.005f); /* 25ms >= 25ms -> run 0.025f */
+            if (vf1 != 0.0f || vf2 != 0.0f || vf3 != 0.0f || vf4 != 0.0f || fabsf(vf5 - 0.025f) > 0.001f) {
+                printf("W6_PHYS_SIM_FAIL: far vehicle 40Hz (%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                       vf1, vf2, vf3, vf4, vf5);
+                p0_fails++;
+            }
+
+            /* Sleeping vehicle skips cleanly, and waking after >16ms runs immediately (no sleep timestamp poison). */
+            g_mock_rb_sleeping = 1;
+            perfopt_driver_begin_frame_ex(11, 5000u);
+            float vs1 = perfopt_phys_sim_test_step(0.005f);
+            for (int f = 12; f <= 15; ++f) {
+                perfopt_driver_begin_frame_ex(f, 5000u);
+                if (perfopt_phys_sim_test_step(0.005f) != 0.0f) p0_fails++;
+            }
+            g_mock_rb_sleeping = 0;
+            g_mock_rb_pos[0] = 25.0f;
+            perfopt_driver_begin_frame_ex(16, 5000u);
+            float vw1 = perfopt_phys_sim_test_step(0.005f); /* 30ms since f10 -> immediate wake run */
+            if (vs1 != 0.0f || fabsf(vw1 - 0.005f) > 1e-4f) {
+                printf("W6_PHYS_SIM_FAIL: vehicle sleep/wake=(%.4f, %.4f)\n", vs1, vw1);
+                p0_fails++;
+            }
+
+            /* Active grenade at PriorityTargetHz=65 -> bounded 65 Hz with exact dt accumulation. */
+            perfopt_phys_sim_test_set_grenades(1);
+            perfopt_driver_begin_frame_ex(17, 5000u);
+            float wg1 = perfopt_phys_sim_test_step(0.005f); /* 5ms < 15.38ms -> skip */
+            perfopt_driver_begin_frame_ex(18, 5000u);
+            float wg2 = perfopt_phys_sim_test_step(0.005f); /* 10ms -> skip */
+            perfopt_driver_begin_frame_ex(19, 5000u);
+            float wg3 = perfopt_phys_sim_test_step(0.005f); /* 15ms -> skip */
+            perfopt_driver_begin_frame_ex(20, 5000u);
+            float wg4 = perfopt_phys_sim_test_step(0.005f); /* 20ms -> run 0.020f */
+            perfopt_phys_sim_test_set_grenades(0);
+            if (wg1 != 0.0f || wg2 != 0.0f || wg3 != 0.0f || fabsf(wg4 - 0.020f) > 0.001f) {
+                printf("W6_PHYS_SIM_FAIL: bounded grenade 65Hz (%.4f, %.4f, %.4f, %.4f)\n",
+                       wg1, wg2, wg3, wg4);
+                p0_fails++;
+            }
+
+            uint64_t veh_forced = 0, sup_veh = 0;
+            perfopt_phys_sim_get_priority_stats(&veh_forced, &sup_veh);
+            if (veh_forced == 0u || sup_veh == 0u) {
+                printf("W6_PHYS_SIM_FAIL: priority stats veh_forced=%llu sup_veh=%llu\n",
+                       (unsigned long long)veh_forced, (unsigned long long)sup_veh);
+                p0_fails++;
+            }
+
+            perfopt_phys_sim_set_vehicle_ranges(NULL, NULL, 0);
+            perfopt_phys_sim_set_target_hz(55);
+            perfopt_phys_sim_set_priority_hz(65);
+        }
+
         /* Reset layout pointers so later tests don't touch stack addresses. */
         perfopt_phys_sim_set_raid_active(0);
         perfopt_phys_sim_set_layout(0, 0x10, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0);
@@ -650,6 +793,197 @@ int perfopt_run_part6_wave6(void) {
         perfopt_driver_reset_clock();
         printf("W6_PAUSE_CLOCK_FAILS=%d\n", p_fails);
         fails += p_fails;
+    }
+
+    /* --- Test 6 (Wave 7A-2): Native PlayerLoopSystem::updateFunction EarlyUpdate Sync --- */
+    {
+        int s_fails = 0;
+        g_mock_phys_sync_calls = 0u;
+        g_mock_time_frame = 777;
+        perfopt_phys_sync_early_init((uintptr_t)&mock_phys_sync_fn, (uintptr_t)&mock_time_frame_fn);
+        perfopt_phys_sync_early_set_state(1, 1, 1);
+
+        void (**slot)(void) = (void (**)(void))perfopt_phys_sync_early_get_fn_slot();
+        if (slot == NULL || *slot == NULL) {
+            printf("W7_PHYS_SYNC_EARLY_FAIL: fn_slot null\n");
+            s_fails++;
+        } else {
+            (*slot)(); /* first call -> sync #1 */
+            (*slot)(); /* same epoch -> skip */
+            (*slot)(); /* same epoch -> skip */
+            perfopt_notify_fixed_update_step();
+            (*slot)(); /* new epoch -> sync #2 */
+
+            uint64_t ps = 0, ec = 0, es = 0;
+            perfopt_phys_sync_early_get_stats(&ps, &ec, &es);
+            if (g_mock_phys_sync_calls != 2u || ps < 2u || es < 2u) {
+                printf("W7_PHYS_SYNC_EARLY_FAIL: calls=%u ps=%llu ec=%llu es=%llu\n",
+                       g_mock_phys_sync_calls,
+                       (unsigned long long)ps, (unsigned long long)ec, (unsigned long long)es);
+                s_fails++;
+            }
+        }
+        perfopt_phys_sync_early_set_state(0, 0, 1);
+        perfopt_phys_sync_early_init(0u, 0u);
+        printf("W7_PHYS_SYNC_EARLY_FAILS=%d\n", s_fails);
+        fails += s_fails;
+    }
+
+    /* --- Test 7 (Wave 7B-2): Native BotHearingPathOpt 15B prologues --- */
+    {
+        int h_fails = 0;
+        uint8_t* hpage = (uint8_t*)perfopt_alloc_near_executable_page((uintptr_t)&perfopt_run_part6_wave6);
+        if (hpage == NULL) {
+            printf("W7_BOT_HEARING_FAIL: alloc_near failed\n");
+            h_fails++;
+        } else {
+            /* Mock AddPointToSearch (15B prologue + mov rax, rcx + ret -> returns place_ptr passed via global?) */
+            static uintptr_t g_mock_place_ret = 0;
+            static uint32_t g_mock_add_calls = 0;
+            static uint32_t g_mock_prev_calls = 0;
+            /* Layout: add at +0x00, prev at +0x100, helpers at +0x200 */
+            static const uint8_t kAddPro15[15] = {
+                0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u,
+                0x48u, 0x89u, 0x74u, 0x24u, 0x10u,
+                0x48u, 0x89u, 0x7Cu, 0x24u, 0x18u
+            };
+            static const uint8_t kPrevPro15[15] = {
+                0x48u, 0x89u, 0x5Cu, 0x24u, 0x10u,
+                0x48u, 0x89u, 0x6Cu, 0x24u, 0x18u,
+                0x48u, 0x89u, 0x7Cu, 0x24u, 0x20u
+            };
+            memset(hpage, 0x90, 4096u);
+            uintptr_t fn_add = (uintptr_t)(hpage + 0x000u);
+            uintptr_t fn_prev = (uintptr_t)(hpage + 0x100u);
+
+            /* At +0x0F of fn_add: call +0x200 (inc g_mock_add_calls; return g_mock_place_ret) - actually simpler: return r9 (owner) in rax!
+             * Wait: if fn_add returns g_mock_place_ret via movabs rax, ... or via indirect pointer at +0x300,
+             * let's read *(uintptr_t*)(rcx + 0x20) as return value! Even simpler: mov rax, [0x300]! */
+            memcpy(hpage + 0x000u, kAddPro15, 15u);
+            /* movabs rax, &g_mock_add_calls; inc dword [rax]; movabs rax, &g_mock_place_ret; mov rax, [rax]; ret */
+            {
+                uint8_t* p = hpage + 0x00Fu;
+                uint64_t a_cnt = (uint64_t)(uintptr_t)&g_mock_add_calls;
+                uint64_t a_ret = (uint64_t)(uintptr_t)&g_mock_place_ret;
+                p[0] = 0x48u; p[1] = 0xB8u; memcpy(p + 2, &a_cnt, 8u);
+                p[10] = 0xFFu; p[11] = 0x00u; /* inc dword [rax] */
+                p[12] = 0x48u; p[13] = 0xB8u; memcpy(p + 14, &a_ret, 8u);
+                p[22] = 0x48u; p[23] = 0x8Bu; p[24] = 0x00u; /* mov rax, [rax] */
+                p[25] = 0xC3u;
+            }
+            memcpy(hpage + 0x100u, kPrevPro15, 15u);
+            /* movabs rax, &g_mock_prev_calls; inc dword [rax]; mov al, 1; ret */
+            {
+                uint8_t* p = hpage + 0x10Fu;
+                uint64_t p_cnt = (uint64_t)(uintptr_t)&g_mock_prev_calls;
+                p[0] = 0x48u; p[1] = 0xB8u; memcpy(p + 2, &p_cnt, 8u);
+                p[10] = 0xFFu; p[11] = 0x00u; /* inc dword [rax] */
+                p[12] = 0xB0u; p[13] = 0x01u; /* mov al, 1 */
+                p[14] = 0xC3u;
+            }
+            DWORD h_old = 0;
+            VirtualProtect(hpage, 4096u, PAGE_EXECUTE_READWRITE, &h_old);
+            FlushInstructionCache(GetCurrentProcess(), hpage, 4096u);
+
+            struct MockPlace { uintptr_t klass; float base[3]; uint8_t reach; uint8_t is_come; uint8_t pad[2]; uintptr_t pt; int32_t conn; } place1 = {
+                0xCAFEBABEULL, { 10.0f, 1.0f, 20.0f }, 1u, 0u, {0, 0}, 0u, 7
+            };
+            uint8_t pl_arr[0x20 + sizeof(uintptr_t)];
+            memset(pl_arr, 0, sizeof(pl_arr));
+            *(uintptr_t*)(pl_arr + 0x20) = (uintptr_t)&place1;
+            struct MockPlList { uintptr_t k; uintptr_t m; uintptr_t items; int32_t size; int32_t ver; } pl_list = {
+                0, 0, (uintptr_t)pl_arr, 1, 1
+            };
+            struct MockBotsGrp { uintptr_t pad[4]; uintptr_t places; } grp = {
+                { 0, 0, 0, 0 }, (uintptr_t)&pl_list
+            };
+            struct MockBotMem { uintptr_t goal_enemy; } mem_e = { 0 };
+            struct MockBotOwner { uintptr_t mem; } bot_o = { (uintptr_t)&mem_e };
+
+            int32_t offs13[13] = {
+                (int32_t)offsetof(struct MockBotsGrp, places),
+                (int32_t)offsetof(struct MockPlList, items),
+                (int32_t)offsetof(struct MockPlList, size),
+                0x20,
+                (int32_t)offsetof(struct MockPlace, base),
+                (int32_t)offsetof(struct MockPlace, reach),
+                (int32_t)offsetof(struct MockPlace, is_come),
+                (int32_t)offsetof(struct MockPlace, pt),
+                (int32_t)offsetof(struct MockPlace, conn),
+                0x10,
+                0x10,
+                (int32_t)offsetof(struct MockBotOwner, mem),
+                (int32_t)offsetof(struct MockBotMem, goal_enemy)
+            };
+
+            if (perfopt_bot_hearing_hook_install(fn_add, fn_prev, 0xCAFEBABEULL, offs13) != 1) {
+                printf("W7_BOT_HEARING_FAIL: hook_install failed\n");
+                h_fails++;
+            } else {
+                typedef uintptr_t (*AddFn)(uintptr_t, const float*, float, uintptr_t, uint8_t, uint8_t, uintptr_t);
+                typedef uint8_t (*PrevFn)(uintptr_t, const float*, uintptr_t, uintptr_t);
+                AddFn call_add = (AddFn)fn_add;
+                PrevFn call_prev = (PrevFn)fn_prev;
+
+                perfopt_driver_reset_clock();
+                perfopt_driver_begin_frame_ex(1, 5000u);
+                perfopt_bot_hearing_set_raid_active(1);
+                perfopt_bot_hearing_set_enabled(1);
+                perfopt_bot_hearing_set_sain_loaded(0);
+                perfopt_bot_hearing_set_budget(1, 250);
+                perfopt_bot_hearing_set_max_y_diff(3.5f);
+
+                g_mock_add_calls = 0u;
+                g_mock_prev_calls = 0u;
+                g_mock_place_ret = (uintptr_t)&place1;
+
+                float ptA[3] = { 10.2f, 1.0f, 20.3f };
+                uintptr_t r1 = call_add((uintptr_t)&grp, ptA, 100.0f, (uintptr_t)&bot_o, 1u, 1u, 0u);
+                uintptr_t r2 = call_add((uintptr_t)&grp, ptA, 100.0f, (uintptr_t)&bot_o, 1u, 1u, 0u);
+                if (r1 != (uintptr_t)&place1 || r2 != (uintptr_t)&place1 || g_mock_add_calls != 1u) {
+                    printf("W7_BOT_HEARING_FAIL: dedup r1=%p r2=%p calls=%u\n", (void*)r1, (void*)r2, g_mock_add_calls);
+                    h_fails++;
+                }
+
+                /* When place1.is_come == 1, dedup must invalidate and re-call orig. */
+                place1.is_come = 1u;
+                uintptr_t r3 = call_add((uintptr_t)&grp, ptA, 100.0f, (uintptr_t)&bot_o, 1u, 1u, 0u);
+                if (r3 != (uintptr_t)&place1 || g_mock_add_calls != 2u) {
+                    printf("W7_BOT_HEARING_FAIL: is_come invalidation calls=%u\n", g_mock_add_calls);
+                    h_fails++;
+                }
+
+                /* CheckOnDestinationsPrev: cache hit on repeat + budget throttle on distinct point #2 in same frame */
+                float from1[3] = { 2.0f, 1.0f, 2.0f };
+                uint8_t c1 = call_prev((uintptr_t)&grp, from1, (uintptr_t)&place1, 0u);
+                uint8_t c2 = call_prev((uintptr_t)&grp, from1, (uintptr_t)&place1, 0u); /* cache hit */
+                float from2[3] = { 50.0f, 1.0f, 50.0f };
+                uint8_t c3 = call_prev((uintptr_t)&grp, from2, (uintptr_t)&place1, 0u); /* throttled (max_paths=1), dy=0 <= 3.5 -> 1 */
+                if (c1 != 1u || c2 != 1u || c3 != 1u || g_mock_prev_calls != 1u) {
+                    printf("W7_BOT_HEARING_FAIL: prev c=(%u,%u,%u) prev_calls=%u\n", c1, c2, c3, g_mock_prev_calls);
+                    h_fails++;
+                }
+
+                uint64_t tot = 0, ded = 0, hit = 0, thr = 0, calc = 0;
+                perfopt_bot_hearing_get_stats(&tot, &ded, &hit, &thr, &calc, NULL, NULL);
+                if (ded != 1u || hit != 1u || thr != 1u || calc != 1u) {
+                    printf("W7_BOT_HEARING_FAIL: stats ded=%llu hit=%llu thr=%llu calc=%llu\n",
+                           (unsigned long long)ded, (unsigned long long)hit,
+                           (unsigned long long)thr, (unsigned long long)calc);
+                    h_fails++;
+                }
+
+                perfopt_bot_hearing_hook_uninstall();
+                if (memcmp(hpage + 0x000u, kAddPro15, 15u) != 0 || memcmp(hpage + 0x100u, kPrevPro15, 15u) != 0) {
+                    printf("W7_BOT_HEARING_FAIL: prologue restore mismatch\n");
+                    h_fails++;
+                }
+            }
+            perfopt_free_executable_page(hpage);
+        }
+        perfopt_driver_reset_clock();
+        printf("W7_BOT_HEARING_FAILS=%d\n", h_fails);
+        fails += h_fails;
     }
 
     return fails;

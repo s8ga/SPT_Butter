@@ -1062,10 +1062,53 @@ PERFOPT_API void perfopt_cycle_meter_get_summary(
 PERFOPT_API int32_t perfopt_cycle_meter_dump_csv(const char* utf8_path);
 
 /**
- * Wave 6 (P0): `PhysicsExtensions+Simulation.Update` death-ragdoll simulation rate.
+ * Wave 6 (P0): `PhysicsExtensions+Simulation.Update` death-ragdoll & Wave 7A priority/vehicle simulation rate.
  */
 PERFOPT_API void perfopt_phys_sim_set_fresh_near_hz(int32_t hz);
 PERFOPT_API int32_t perfopt_phys_sim_get_fresh_near_hz(void);
+PERFOPT_API void perfopt_phys_sim_set_vehicle_ranges(const uintptr_t* begins, const uintptr_t* ends, int32_t count);
+PERFOPT_API void perfopt_phys_sim_set_priority_hz(int32_t hz);
+PERFOPT_API int32_t perfopt_phys_sim_get_priority_hz(void);
+PERFOPT_API void perfopt_phys_sim_get_priority_stats(
+    uint64_t* out_vehicle_near_forced,
+    uint64_t* out_support_vehicle_events);
+
+/**
+ * Wave 7A-2: Native EarlyUpdate PlayerLoopSystem::updateFunction Sync Callback (`perfopt_bot_late_hook.c`).
+ */
+PERFOPT_API void perfopt_phys_sync_early_init(uintptr_t phys_sync_fn, uintptr_t time_frame_fn);
+PERFOPT_API uintptr_t perfopt_phys_sync_early_get_fn_slot(void);
+PERFOPT_API void perfopt_phys_sync_early_set_state(int32_t raid_active, int32_t enabled, int32_t reset_epoch_sync);
+PERFOPT_API void perfopt_phys_sync_early_get_stats(
+    uint64_t* out_phase_syncs,
+    uint64_t* out_early_calls,
+    uint64_t* out_epoch_skips);
+
+/**
+ * Wave 7B-2: Native BotHearingPathOpt (`perfopt_bot_hearing_hook.c`).
+ */
+PERFOPT_API int32_t perfopt_bot_hearing_hook_install(
+    uintptr_t add_point_base,
+    uintptr_t check_prev_base,
+    uintptr_t klass_place_for_check,
+    const int32_t* offs13);
+PERFOPT_API void perfopt_bot_hearing_set_enabled(int32_t enabled);
+PERFOPT_API void perfopt_bot_hearing_set_raid_active(int32_t active);
+PERFOPT_API void perfopt_bot_hearing_set_sain_loaded(int32_t loaded);
+PERFOPT_API void perfopt_bot_hearing_set_budget(int32_t max_paths_per_frame, int32_t frame_budget_us);
+PERFOPT_API void perfopt_bot_hearing_set_max_y_diff(float max_y_diff);
+PERFOPT_API void perfopt_bot_hearing_clear_caches(void);
+PERFOPT_API void perfopt_bot_hearing_get_stats(
+    uint64_t* out_total_calls,
+    uint64_t* out_group_dedup_hits,
+    uint64_t* out_path_cache_hits,
+    uint64_t* out_budget_throttled,
+    uint64_t* out_paths_calculated,
+    uintptr_t* out_add_site,
+    uintptr_t* out_prev_site);
+PERFOPT_API void perfopt_bot_hearing_add_get_cave(uintptr_t* out_stub_addr, uint32_t* out_stub_bytes);
+PERFOPT_API void perfopt_bot_hearing_prev_get_cave(uintptr_t* out_stub_addr, uint32_t* out_stub_bytes);
+PERFOPT_API void perfopt_bot_hearing_hook_uninstall(void);
 
 #ifdef __cplusplus
 }

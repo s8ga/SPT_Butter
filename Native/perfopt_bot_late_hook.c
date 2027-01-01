@@ -1258,3 +1258,89 @@ PERFOPT_API void perfopt_arms_late_hook_uninstall(void) {
     ik_tier_uninstall(&g_arms_late_hook);
 #endif
 }
+
+/* ============================================================================
+ * Wave 7A-2: Native EarlyUpdate PlayerLoopSystem::updateFunction Sync Callback
+ * Zero ScriptingInvocation / IL_STUB_ReversePInvoke / CoreCLR transitions.
+ * ============================================================================ */
+
+typedef void (*PhysSyncTransformsFn)(void);
+typedef int32_t (*TimeGetFrameCountFn)(void);
+
+typedef struct PhysSyncEarlyState {
+    uintptr_t phys_sync_fn;
+    uintptr_t time_frame_fn;
+    uint64_t phase_syncs;
+    uint64_t early_calls;
+    uint64_t epoch_skips;
+    int32_t raid_active;
+    int32_t enabled;
+    int32_t synced_once;
+    uint32_t last_synced_epoch;
+} PhysSyncEarlyState;
+
+static PhysSyncEarlyState g_phys_sync_early = { 0 };
+
+static void phys_sync_early_update_native(void) {
+    ++g_phys_sync_early.early_calls;
+    if (!__atomic_load_n(&g_phys_sync_early.raid_active, __ATOMIC_ACQUIRE)
+        || !__atomic_load_n(&g_phys_sync_early.enabled, __ATOMIC_ACQUIRE))
+    {
+        return;
+    }
+    const uint32_t cur_epoch = __atomic_load_n(&g_fixed_update_epoch, __ATOMIC_ACQUIRE);
+    if (g_phys_sync_early.synced_once && cur_epoch == g_phys_sync_early.last_synced_epoch) {
+        ++g_phys_sync_early.epoch_skips;
+        return;
+    }
+    const uintptr_t sync_addr = __atomic_load_n(&g_phys_sync_early.phys_sync_fn, __ATOMIC_ACQUIRE);
+    if (sync_addr == 0u) {
+        return;
+    }
+    g_phys_sync_early.synced_once = 1;
+    g_phys_sync_early.last_synced_epoch = cur_epoch;
+    ((PhysSyncTransformsFn)sync_addr)();
+
+    uint32_t cur_frame = 0u;
+    const uintptr_t frame_addr = __atomic_load_n(&g_phys_sync_early.time_frame_fn, __ATOMIC_ACQUIRE);
+    if (frame_addr != 0u) {
+        const int32_t f = ((TimeGetFrameCountFn)frame_addr)();
+        if (f > 0) cur_frame = (uint32_t)f;
+    }
+    if (cur_frame == 0u) {
+        cur_frame = perfopt_bot_late_get_frame() + 1u;
+    }
+    __atomic_store_n(&g_arms_sync_hook.last_manual_sync_frame, cur_frame, __ATOMIC_RELAXED);
+    g_arms_sync_hook.last_local_sync_epoch = cur_epoch;
+    ++g_phys_sync_early.phase_syncs;
+}
+
+static void (*g_phys_sync_early_fn_slot)(void) = &phys_sync_early_update_native;
+
+PERFOPT_API void perfopt_phys_sync_early_init(uintptr_t phys_sync_fn, uintptr_t time_frame_fn) {
+    __atomic_store_n(&g_phys_sync_early.phys_sync_fn, phys_sync_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_phys_sync_early.time_frame_fn, time_frame_fn, __ATOMIC_RELEASE);
+}
+
+PERFOPT_API uintptr_t perfopt_phys_sync_early_get_fn_slot(void) {
+    return (uintptr_t)&g_phys_sync_early_fn_slot;
+}
+
+PERFOPT_API void perfopt_phys_sync_early_set_state(int32_t raid_active, int32_t enabled, int32_t reset_epoch_sync) {
+    __atomic_store_n(&g_phys_sync_early.raid_active, raid_active ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_phys_sync_early.enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    if (reset_epoch_sync) {
+        g_phys_sync_early.synced_once = 0;
+        g_phys_sync_early.last_synced_epoch = 0u;
+    }
+}
+
+PERFOPT_API void perfopt_phys_sync_early_get_stats(
+    uint64_t* out_phase_syncs,
+    uint64_t* out_early_calls,
+    uint64_t* out_epoch_skips)
+{
+    if (out_phase_syncs) *out_phase_syncs = g_phys_sync_early.phase_syncs;
+    if (out_early_calls) *out_early_calls = g_phys_sync_early.early_calls;
+    if (out_epoch_skips) *out_epoch_skips = g_phys_sync_early.epoch_skips;
+}
