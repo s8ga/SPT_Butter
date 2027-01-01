@@ -2,9 +2,11 @@
   <img src="StaticAssets/logo.jpg" alt="SPT_Butter Logo" width="220" />
 </p>
 
-<h1 align="center">SPT_Butter (<code>v0.32.0</code>)</h1>
+<h1 align="center">SPT_Butter (<code>v0.33.0</code>)</h1>
 
 High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player Tarkov (SPT 5.0.0 / 5.0.1)** and **Project Fika (Host / Client / Headless)** built cleanly from hardware PMC/ETW telemetry forensics, AVX2+FMA3 vectorized spatial classification, and zero-marshaling x64 native hooks (`SPT_Butter.Client.dll` + `SPT_ButterNative.dll`).
+
+> **Install Only ONE Performance Optimization Mod**: Do **not** stack `SPT_Butter` alongside other broad engine/AI performance overhauls (such as `SPT-MultiCore-AI` or `Better Performance`). Running multiple plugins that patch the same Unity/PhysX/AI loops causes redundant detours or conflicts. Pick one optimizer and let `SPT_Butter` handle your engine + AI stack cleanly.
 
 > **Zero Visual Compromise by Default**: Unlike aggressive config edits that cut shadow distance, foliage, or LODs, `SPT_Butter` achieves its gains by eliminating wasted redundant physics queries, off-screen/occluded AI animation work, Unity scene traversal bottlenecks, and managed-to-native marshaling overhead.
 
@@ -32,11 +34,12 @@ High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player
 
 ## Installation
 
-1. Download **`SPT_Butter-v0.32.0-SPT5.0.x.zip`** from the [Releases](../../releases) page.
-2. Extract the archive into your **SPT 5.0.x root directory** so files land at:
+1. Download **`SPT_Butter-v0.33.0-SPT5.0.x.zip`** from the [Releases](../../releases) page.
+2. Make sure you have **only one** performance optimization mod installed (remove `Better Performance` / `SPT-MultiCore-AI` if present).
+3. Extract the archive into your **SPT 5.0.x root directory** so files land at:
    - `BepInEx/plugins/SPT_Butter/SPT_Butter.Client.dll`
    - `BepInEx/plugins/SPT_Butter/SPT_ButterNative.dll`
-3. Launch the game normally. No manual `.cfg` edits are needed (`Fidelity` preset is active by default; config is stored at `BepInEx/config/com.s8.butter.cfg`).
+4. Launch the game normally. No manual `.cfg` edits are needed (`Fidelity` preset is active by default; config is stored at `BepInEx/config/com.s8.butter.cfg`).
 
 ---
 
@@ -56,8 +59,13 @@ High-FPS, low-stutter CPU & Unity engine optimization plugin for **Single Player
 
 ### 3. Combat Spike Suppression & Unity Engine Hotpaths
 - **Event-Driven AI Hostility**: Replaces per-frame LINQ allocation inside `BotGroupHostility` with $O(1)$ pointer-set checks and event dirty-gating (`94.8%–97.1%` scan elision).
-- **Microsecond Frame Budgeters**: Caps per-frame bursts for hearing-triggered `NavMesh.CalculatePath` and `CoverFindGraphSearchData.GetCover` using `250 us` QPC time budgets to crush firefight stutter spikes.
+- **Zero-CLR Native Hearing Path & Microsecond Budgeters**: Pure native 15B x64 deduplication and spatial-pair path caching for `BotsGroup.AddPointToSearch` / `CheckOnDestinationsPrev` (`BotHearingPathOpt`, zero `IL_STUB_ReversePInvoke`) plus `250 us` QPC budgets for `CoverFindGraphSearchData.GetCover` to crush firefight stutter spikes.
+- **Native `EarlyUpdate` & BTR/Grenade Bounded Physics**: Runs `PhysicsSyncCoalescerOpt` `EarlyUpdate[0]` directly through a native C `PlayerLoopSystem.updateFunction` slot (`MaxShotSyncsPerFrame = 1`), and classifies BTR `WheelDrive` / `VehicleSuspension` (`PhysicsSimOpt` `PriorityTargetHz = 65 Hz`, still above Unity's `50 Hz` physics tick) so Streets BTR wheels never bypass rigidbody simulation throttling.
 - **`UnityPlayer.dll` Engine Paths**: Lock-free & AVX2 paths in `RendererScene::UpdateDirty`, `LODGroupManager::CalculateLODJob`, `CullScene::FilterRenderers`, `CullLights`, `JobQueue::Steal`, `MeshRenderer::BuildVisibleNodes`, and static PE `.pdata` unwind support for clean profiling stack traces.
+
+### 4. `7. Bonus & Misc` (Isolated Optional QoL & Diagnostics)
+- **`FixFps3OnePercentLow`** (Default `true`): Fixes EFT's console `fps 3` `1% Low FPS` readout (stuck at `0` in vanilla 1.3.5) via a zero-allocation QPC sliding window without allocating the legacy graph `Texture2D` (can be disabled live in F12 with zero residue).
+- **`EnableAiFriendlyFireGuard`** (Default `false`): Optional native AI barrel/capsule friendly-fire guard and `ShootData.CheckFriendlyFire` linecast cache. Installs **0 native hooks, 0 patched bytes, and 0 runtime overhead** when disabled, and supports live F12 toggle-on lazy installation.
 
 ---
 
@@ -120,7 +128,7 @@ Prerequisites:
 No local SPT installation or manual DLL copying is required — NuGet resolves all SPT/BepInEx/GameLib references automatically:
 
 ```powershell
-# Compiles Native DLL, runs all C/SIMD unit tests, builds C# plugin via NuGet, and outputs dist/SPT_Butter-v0.31.1-SPT5.0.x.zip
+# Compiles Native DLL, runs all C/SIMD unit tests, builds C# plugin via NuGet, and outputs dist/SPT_Butter-v0.33.0-SPT5.0.x.zip
 .\Package.ps1
 ```
 

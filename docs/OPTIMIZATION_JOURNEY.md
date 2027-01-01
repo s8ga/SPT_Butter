@@ -54,6 +54,14 @@ Initial profiling on dense AI raids (`24–32` bots on Streets of Tarkov and Cus
   - **Per-Sub-Hook Yielding & Health Transparency**: Yields only individual colliding sub-hooks (`ShootData.Shoot`, `AddEnemyAction`, `VisualPass`, `FBBIKUpdate`, `Simulation.Update`, `CorpseShadowOpt`) and displays detected interop mods, exact Harmony yield owners, and live native/Harmony patch counts in startup logs, F12, and telemetry.
   - **AMD Dual-CCD / 3D V-Cache & Idle Hook Cleanup**: Added `RelationCache` L3 slice scheduling (`maxL3SliceMB >= 32 && ccdThreads >= 12`), retired `SuppressIdleConfigManager` completely, and fixed `SuppressOrphanedHarmonyDetours` to restore `sharedBodyGuard.Original` cleanly.
 
+### 8. `v0.33.0`: `1080p` Pareto Bottlenecks & `7. Bonus & Misc` Isolation
+- **Discovery**: Clean `1,000 Hz` WPR profiling at `1920×1080` (`Fidelity`) pinpointed three hidden tail-frame bottlenecks: (1) Streets BTR `WheelDrive`/`VehicleSuspension` rigidbodies stayed awake continuously and triggered `any_exempt == 1` in `PhysicsSimOpt`, forcing `100%` uncapped `Physics.Simulate` (`3,790/3,790` frames, `skip_pct` `2.4%–2.7%`); (2) `PhysicsSyncCoalescerOpt`'s `EarlyUpdate[0]` managed delegate paid `0.19–0.43 ms/f` in `IL_STUB_ReversePInvoke`, while `MaxShotSyncsPerFrame = 4` caused `WaitForActiveSimulationJobs` spikes during gunfire; and (3) `BotHearingPathOpt`'s Harmony wrappers generated `+1.02 ms/f` marshaling spikes in `bigmap` firefights.
+- **Fix**:
+  - **Bounded `PriorityTargetHz = 65 Hz` (`PhysicsSimOpt`)**: Classified `WheelDrive.OnEnable` and `VehicleSuspension.SuspensionOn` as `RB_FLAG_VEHICLE` (`<= 45m` at `65 Hz`, `> 45m` at `55 Hz`), raising Streets skip rate from `2.42%–2.67%` to `54.4%–61.2%` and removing `Physics.Simulate` from the `w68` Top 40.
+  - **Zero-CLR Native `EarlyUpdate` + `MaxShotSyncsPerFrame = 1`**: Replaced the managed `EarlyUpdate[0]` delegate with a native C `PlayerLoopSystem.updateFunction` pointer (`0` `IL_STUB_ReversePInvoke` transitions) and tightened pre-shot syncs to `1/frame` (`-0.428 ms` mean / `-3.046 ms` CVaR99 on Streets gunfire).
+  - **Zero-ReversePInvoke Native `BotHearingPathOpt`**: Replaced Harmony wrappers on `AddPointToSearch` and `CheckOnDestinationsPrev` with lock-free 15B native x64 hooks (with `_PlacesForCheck` live-object GC validation and SAIN `_goalEnemy` bypass), improving `bigmap` live-firefight `p50` `8.54 -> 7.93 ms` and `CVaR99` `11.62 -> 10.85 ms`.
+  - **`7. Bonus & Misc` Isolation**: Relocated `FixFps3OnePercentLow` and `EnableAiFriendlyFireGuard` (default `false`, lazy zero-hook install) into `7. Bonus & Misc`.
+
 ---
 
 ## Phase 3 — Rejected Experiments (Negative Results We Measured & Cut)

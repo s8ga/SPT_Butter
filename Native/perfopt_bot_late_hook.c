@@ -1264,8 +1264,8 @@ PERFOPT_API void perfopt_arms_late_hook_uninstall(void) {
  * Zero ScriptingInvocation / IL_STUB_ReversePInvoke / CoreCLR transitions.
  * ============================================================================ */
 
-typedef void (*PhysSyncTransformsFn)(void);
-typedef int32_t (*TimeGetFrameCountFn)(void);
+typedef void (*PhysSyncTransformsFn)(uintptr_t mi);
+typedef int32_t (*TimeGetFrameCountFn)(uintptr_t mi);
 
 typedef struct PhysSyncEarlyState {
     uintptr_t phys_sync_fn;
@@ -1299,12 +1299,12 @@ static void phys_sync_early_update_native(void) {
     }
     g_phys_sync_early.synced_once = 1;
     g_phys_sync_early.last_synced_epoch = cur_epoch;
-    ((PhysSyncTransformsFn)sync_addr)();
+    ((PhysSyncTransformsFn)sync_addr)(0u);
 
     uint32_t cur_frame = 0u;
     const uintptr_t frame_addr = __atomic_load_n(&g_phys_sync_early.time_frame_fn, __ATOMIC_ACQUIRE);
     if (frame_addr != 0u) {
-        const int32_t f = ((TimeGetFrameCountFn)frame_addr)();
+        const int32_t f = ((TimeGetFrameCountFn)frame_addr)(0u);
         if (f > 0) cur_frame = (uint32_t)f;
     }
     if (cur_frame == 0u) {

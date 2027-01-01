@@ -166,10 +166,12 @@ static void mock_rb_get_pos(float* out3, uintptr_t rb_ptr, uintptr_t mi) {
 
 static uint32_t g_mock_phys_sync_calls = 0u;
 static int32_t g_mock_time_frame = 100;
-static void mock_phys_sync_fn(void) {
+static void mock_phys_sync_fn(uintptr_t mi) {
+    (void)mi;
     ++g_mock_phys_sync_calls;
 }
-static int32_t mock_time_frame_fn(void) {
+static int32_t mock_time_frame_fn(uintptr_t mi) {
+    (void)mi;
     return g_mock_time_frame;
 }
 
